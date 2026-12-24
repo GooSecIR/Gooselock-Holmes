@@ -1,0 +1,12 @@
+{
+  "name": "pandas",
+  "description": "Run a custom Python pandas/numpy script over input evidence files (csv, tsv, xlsx/xls, json/jsonl). Inputs are loaded into dict 'dfs' keyed by file stem and 'df' when exactly one input. Set a variable named 'result' (DataFrame or value) to save/print it; can also write files to /output (e.g. pd.DataFrame(...).to_csv('/output/out.csv', index=False)). Print summaries to stdout.",
+  "image": "dfir-tool-pandas:latest",
+  "args": [],
+  "params": {
+    "script": {"type": "string", "required": true, "description": "Python code to execute with pd, np, dfs, df, inputs, output_dir available"}
+  },
+  "memory": "2g",
+  "cpus": 1,
+  "timeout": 300
+}

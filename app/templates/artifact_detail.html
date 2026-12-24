@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}{{ art.name }} — Case {{ case.id }}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ case.id }}?tab=evidence">{{ case.id }}</a></div>
+{% include "_case_page_header.html" %}
+{% set active_tab = 'evidence' %}
+{% include "_case_tabs.html" %}
+
+<div class="page-head" style="margin-top:0; margin-bottom:12px;">
+  <div>
+    <h2 style="margin:0;">{{ art.name }}</h2>
+    <div class="muted small" style="margin-top:4px;">Artifact #{{ art.id }} · Dropzone {{ dz.name }} · Case {{ case.id }} — {{ case.title }}</div>
+  </div>
+  <div class="actions">
+    <a class="btn secondary" href="/cases/{{ case.id }}?tab=evidence">← Back to evidence</a>
+    {% if file_exists %}
+    <a class="btn secondary" href="/cases/{{ case.id }}/artifacts/{{ art.id }}/download">Download full file</a>
+    {% endif %}
+  </div>
+</div>
+
+<div class="card">
+  <dl class="kv">
+    <dt>Artifact ID</dt><dd class="mono">{{ art.id }}</dd>
+    <dt>Kind</dt><dd><span class="badge">{{ art.kind }}</span></dd>
+    <dt>Path</dt><dd class="mono small">{{ display_path }}<div class="muted">full: {{ art.path }}</div></dd>
+    <dt>Origin</dt><dd>{{ origin }} <span class="muted small">({{ art.source }})</span></dd>
+    <dt>Size</dt><dd title="{{ file_size }} bytes">{{ human_size(file_size) }}</dd>
+    <dt>SHA-256</dt><dd class="mono small">{{ art.sha256 or "—" }}</dd>
+    <dt>Registered</dt><dd class="small muted">{{ art.created_at }}</dd>
+  </dl>
+</div>
+
+<h2>Preview</h2>
+{% if not file_exists %}
+  <div class="empty">File is missing on disk.</div>
+{% elif preview_kind == 'hex' %}
+  <div class="muted small" style="margin-bottom:6px;">Binary file — showing first 4 KB as hex dump.{% if truncated %} Full file is larger than the 150 KB text preview limit; use Download.{% endif %}</div>
+  <pre class="artifact-preview mono">{{ hex_preview }}</pre>
+{% else %}
+  <div class="muted small" style="margin-bottom:6px;">
+    Text preview{% if truncated %} — first 150 KB only (use Download for the full file){% endif %}.
+  </div>
+  <pre class="artifact-preview mono" id="artifact-preview">{{ preview_text }}</pre>
+{% endif %}
+{% endblock %}

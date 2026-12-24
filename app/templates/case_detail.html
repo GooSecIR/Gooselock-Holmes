@@ -1,0 +1,620 @@
+{% extends "base.html" %}
+{% block title %}Case {{ case.id }} — Gooselock Holmes{% endblock %}
+{% block head %}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a></div>
+{% include "_case_page_header.html" %}
+
+{% set active_tab = tab %}
+{% include "_case_tabs.html" %}
+
+{% if tab == 'overview' %}
+<div id="overview-region"{% if busy %} hx-get="/cases/{{ case.id }}/fragments/overview" hx-trigger="dfirPipelineDone from:body" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>
+<h2>AI Summary</h2>
+<div class="card">
+  {% if case.summary %}
+    <div class="summary summary-md">{{ case.summary|markdown }}</div>
+  {% else %}
+    <div class="muted">No analysis summary yet. Click <strong>Analyze</strong> after ingestion completes.</div>
+  {% endif %}
+</div>
+
+<h2>Dropzones &amp; Statement</h2>
+{% for d in dropzones %}
+<div class="card">
+  <h3 style="margin-top:0;">{{ d.name }} <span class="badge {{ d.ingest_status }}">{{ d.ingest_status }}</span></h3>
+  <div class="prewrap">{{ d.statement or "(no statement)" }}</div>
+</div>
+{% endfor %}
+
+{% include "_case_context_region.html" %}
+
+<h2>Findings ({{ findings|length }})</h2>
+{% if findings %}
+  {% for f in findings %}
+  <div class="finding sev-{{ f.severity }}">
+    <h4><span class="badge {{ f.severity }}">{{ f.severity }}</span> {{ f.title }}</h4>
+    <div class="finding-md summary-md">{{ f.description|finding_markdown }}</div>
+    {% if f.rationale %}<div class="finding-rationale small muted"><strong>Evidence:</strong> {{ f.rationale|finding_markdown }}</div>{% endif %}
+    {% if f.events %}
+    <p class="small">Flagged timeline event IDs:
+      {% for eid in f.events %}<a class="mono" href="/cases/{{ case.id }}/timeline?view=ai">{{ eid }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+    </p>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<div class="empty">No findings recorded yet.</div>
+{% endif %}
+
+<h2>Chat findings ({{ chat_findings|length }})</h2>
+<div class="muted small" style="margin-bottom:8px;">Major findings recorded by the interactive agent chat. They are kept separate from the main analysis findings above.</div>
+{% if chat_findings %}
+  {% for f in chat_findings %}
+  <div class="finding sev-{{ f.severity }}">
+    <h4><span class="badge {{ f.severity }}">{{ f.severity }}</span> {{ f.title }}
+      {% if f.chat_id %}<a class="small" href="/cases/{{ case.id }}/chat?chat={{ f.chat_id }}">open chat →</a>{% endif %}
+    </h4>
+    <div class="finding-md summary-md">{{ f.description|finding_markdown }}</div>
+    {% if f.rationale %}<div class="finding-rationale small muted"><strong>Evidence:</strong> {{ f.rationale|finding_markdown }}</div>{% endif %}
+    {% if f.events %}
+    <p class="small">Related timeline event IDs:
+      {% for eid in f.events %}<a class="mono" href="/cases/{{ case.id }}/timeline?view=ai">{{ eid }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+    </p>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<div class="empty">No major chat findings recorded yet. <a href="/cases/{{ case.id }}/chat">Ask Gooselock Holmes →</a></div>
+{% endif %}
+
+</div>
+
+{% elif tab == 'evidence' %}
+{% for d in dropzones %}
+<div class="card">
+  <h3 style="margin-top:0;">Dropzone {{ d.name }} <span class="badge {{ d.ingest_status }}">{{ d.ingest_status }}</span></h3>
+  <div class="prewrap" style="margin-bottom:10px;">{{ d.statement or "(no statement)" }}</div>
+  {% if d.uploads %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>ID</th><th>Uploaded file</th><th>Kind</th><th>Size</th><th>SHA-256</th><th>Uploaded (UTC)</th></tr></thead>
+      <tbody>
+      {% for a in d.uploads %}
+        <tr>
+          <td class="mono small">{{ a.id }}</td>
+          <td class="mono small">{{ a.name }}<div class="muted">{{ a.path }}</div></td>
+          <td><span class="badge">{{ a.kind }}</span></td>
+          <td class="small" title="{{ a.size }} bytes">{{ human_size(a.size) }}</td>
+          <td class="mono small">
+            {% if a.sha256 %}
+            <button type="button" class="sha-copy" data-sha="{{ a.sha256 }}" title="Click to copy full SHA-256: {{ a.sha256 }}" aria-label="Copy SHA-256 of {{ a.name }}">{{ short_hash(a.sha256) }}</button>
+            {% else %}—{% endif %}
+          </td>
+          <td class="small muted">{{ a.created_at }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="muted small">No uploaded evidence files (statement-only dropzone).</div>
+  {% endif %}
+</div>
+{% endfor %}
+
+<h2>Evidence artifacts (<span id="evidence-total-count"{% if busy %} hx-get="/cases/{{ case.id }}/fragments/evidence-count" hx-trigger="every 5s" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>{{ artifact_total }}</span> total, filtered below)</h2>
+<div class="table-controls">
+  <label>Scope:
+    <select id="evidence-scope">
+      <option value="extracted" selected>Extracted evidence (from archives)</option>
+      <option value="source">Uploads + extracted</option>
+      <option value="derived">Tool outputs only</option>
+      <option value="all">All artifacts</option>
+    </select>
+  </label>
+  <label>Kind:
+    <select id="evidence-kind">
+      <option value="">All kinds</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="evidence-unknown"> Show unknown / unclassified files <span id="evidence-unknown-count" class="muted"></span></label>
+  <span class="muted small">Uploaded originals are listed above; the table defaults to files extracted from them, hiding tool outputs and unknown files. Paths are relative to the archive root; click a row to preview/open it, or use column filters for path, kind, size.</span>
+</div>
+<div id="evidence-table"></div>
+
+{% elif tab == 'runs' %}
+{% include "_runs_region.html" %}
+
+{% elif tab == 'sessions' %}
+<h2>Sessions</h2>
+<div class="tabs sessions-view-tabs" id="sessions-view-tabs">
+  <a href="#" class="active" data-session-view="standard">Standard</a>
+  <a href="#" data-session-view="freeform">LLM freeform</a>
+</div>
+<div class="sessions-compare" id="sessions-compare">
+  <section class="session-pane active-pane" data-pane="standard" id="pane-standard">
+    <div class="session-pane-head">
+      <div>
+        <h3>Standard sessions</h3>
+        <div class="muted small">Grouped by host (fallback user), split on idle gaps &gt; {{ session_gap }} min.</div>
+      </div>
+    </div>
+    <div class="table-controls">
+      <label><input type="checkbox" id="sessions-hide-fs" checked> Hide filesystem-only</label>
+      <label><input type="checkbox" id="sessions-flagged-only"> Flagged only</label>
+      <input type="search" id="sessions-search" placeholder="Search users, host, summary, actions…" style="max-width:250px; padding:5px 8px; border:1px solid #c1c7d0; border-radius:3px;">
+      <span class="muted small" id="sessions-status"></span>
+    </div>
+    <div id="sessions-feed"></div>
+    <div style="margin-top:10px;"><button class="btn secondary" id="sessions-more" type="button" style="display:none;">Load more sessions</button></div>
+  </section>
+
+  <section class="session-pane" data-pane="freeform" id="pane-freeform">
+    <div class="session-pane-head">
+      <div>
+        <h3>LLM freeform sessions</h3>
+        <div class="muted small">Separate agent groups events freely and flags relevant events; summaries are generated at the end.</div>
+      </div>
+      <div class="actions"><button class="btn" id="freeform-build-btn" type="button">Build sessions</button></div>
+    </div>
+    <div class="muted small" id="freeform-build-status" style="margin-bottom:8px;"></div>
+    <div class="table-controls">
+      <label><input type="checkbox" id="freeform-flagged-only"> Flagged only</label>
+      <input type="search" id="freeform-search" placeholder="Search users, hosts, summary, actions…" style="max-width:250px; padding:5px 8px; border:1px solid #c1c7d0; border-radius:3px;">
+      <span class="muted small" id="freeform-sessions-status"></span>
+    </div>
+    <div id="freeform-sessions-feed"></div>
+    <div style="margin-top:10px;"><button class="btn secondary" id="freeform-sessions-more" type="button" style="display:none;">Load more sessions</button></div>
+  </section>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if tab in ('evidence', 'sessions') %}
+<script src="/static/vendor/tabulator.min.js"></script>
+<script src="/static/tables.js?v=2"></script>
+<script>
+(function () {
+  var caseId = {{ case.id|tojson }};
+{% if tab == 'evidence' %}
+  function fmtPath(cell) {
+    var d = cell.getRow().getData();
+    var v = d.display_path || cell.getValue() || "";
+    return '<span class="mono small" title="' + dfirEsc(d.path || v) + '">' + dfirEsc(v) + '</span>';
+  }
+  function fmtOrigin(cell) {
+    var d = cell.getRow().getData();
+    return '<span class="small">' + dfirEsc(d.origin || d.source || "") + '</span>';
+  }
+  function fmtSize(cell) {
+    var n = Number(cell.getValue() || 0);
+    var s = n;
+    var units = ["B", "KB", "MB", "GB", "TB"];
+    var i = 0;
+    while (s >= 1024 && i < units.length - 1) { s = s / 1024; i++; }
+    var disp = i === 0 ? Math.round(s) + " B" : s.toFixed(1) + " " + units[i];
+    return '<span title="' + dfirEsc(n) + ' bytes">' + dfirEsc(disp) + '</span>';
+  }
+  function fmtSha(cell) {
+    var v = cell.getValue() || "";
+    if (!v) return '<span class="muted small">—</span>';
+    return '<button type="button" class="sha-copy mono small" data-sha="' + dfirEsc(v) + '" title="Click to copy full SHA-256: ' + dfirEsc(v) + '" aria-label="Copy full SHA-256">' + dfirEsc(v.slice(0, 12)) + '</button>';
+  }
+  function fmtKind(cell) {
+    var v = cell.getValue() || "";
+    return '<span class="badge">' + dfirEsc(v) + '</span>';
+  }
+  function legacyCopyText(text) {
+    return new Promise(function (resolve, reject) {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-1000px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        var ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) resolve(); else reject(new Error("copy failed"));
+      } catch (err) { reject(err); }
+    });
+  }
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).catch(function () { return legacyCopyText(text); });
+    }
+    return legacyCopyText(text);
+  }
+  function flashCopy(btn, ok) {
+    if (!btn.dataset.origText) btn.dataset.origText = btn.textContent;
+    if (!btn.dataset.origTitle) btn.dataset.origTitle = btn.getAttribute("title") || "";
+    btn.textContent = ok ? "Copied" : "Copy failed";
+    btn.classList.toggle("copied", ok);
+    btn.classList.toggle("copy-failed", !ok);
+    if (ok) btn.title = "Copied full SHA-256";
+    clearTimeout(btn._shaTimer);
+    btn._shaTimer = setTimeout(function () {
+      btn.textContent = btn.dataset.origText;
+      btn.classList.remove("copied", "copy-failed");
+      btn.title = btn.dataset.origTitle;
+    }, 1200);
+  }
+  document.addEventListener("click", function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest(".sha-copy") : null;
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var sha = btn.getAttribute("data-sha") || "";
+    if (!sha) return;
+    copyText(sha).then(function () { flashCopy(btn, true); }).catch(function () { flashCopy(btn, false); });
+  }, true);
+  var evKindSel = document.getElementById("evidence-kind");
+  var evUnknownCount = document.getElementById("evidence-unknown-count");
+  var evParams = { scope: document.getElementById("evidence-scope").value, kind: "", include_unknown: "0" };
+  var evCols = [
+    {title: "ID", field: "id", width: 60, headerFilter: "input", headerFilterPlaceholder: "id"},
+    {title: "Kind", field: "kind", width: 125, formatter: fmtKind, headerFilter: "input", headerFilterPlaceholder: "kind"},
+    {title: "Path", field: "path", minWidth: 230, widthGrow: 5, formatter: fmtPath, headerFilter: "input", headerFilterPlaceholder: "path"},
+    {title: "Size", field: "size", width: 85, hozAlign: "right", formatter: fmtSize, headerFilter: "input", headerFilterPlaceholder: "bytes"},
+    {title: "Origin", field: "origin", width: 115, formatter: fmtOrigin, headerSort: false},
+    {title: "SHA-256", field: "sha256", width: 120, formatter: fmtSha}
+  ];
+  var evTable = dfirTable("#evidence-table", "/api/cases/" + encodeURIComponent(caseId) + "/evidence", evCols, {
+    params: evParams, paginationSize: 50, placeholder: "No artifacts match.",
+    extra: {
+      rowClick: function (e, row) {
+        var id = row.getData().id;
+        if (id !== undefined && id !== null) {
+          window.location.href = "/cases/" + encodeURIComponent(caseId) + "/artifacts/" + encodeURIComponent(id);
+        }
+      },
+      rowFormatter: function (row) {
+        row.getElement().style.cursor = "pointer";
+        row.getElement().title = "Click to open artifact";
+      }
+    }
+  });
+  dfirAutoHide(evTable, [
+    {field: "sha256", minWidth: 900}
+  ]);
+  function loadEvidenceKinds() {
+    fetch("/api/cases/" + encodeURIComponent(caseId) + "/evidence/summary?scope=" + encodeURIComponent(evParams.scope), {headers: {Accept: "application/json"}})
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        var prev = evKindSel.value;
+        var opts = ['<option value="">All kinds (' + (data.total || 0) + ')</option>'];
+        var unknownCount = 0;
+        (data.kinds || []).forEach(function (k) {
+          if (k.kind === "unknown") unknownCount = k.count;
+          opts.push('<option value="' + dfirEsc(k.kind) + '">' + dfirEsc(k.kind) + ' (' + k.count + ')</option>');
+        });
+        if (evUnknownCount) evUnknownCount.textContent = unknownCount ? "(" + unknownCount + " hidden)" : "";
+        evKindSel.innerHTML = opts.join("");
+        if (prev && (data.kinds || []).some(function (k) { return k.kind === prev; })) {
+          evKindSel.value = prev;
+        } else if (prev) {
+          evKindSel.value = "";
+          evParams.kind = "";
+          evTable.dfirRefresh();
+        }
+      }).catch(function () {});
+  }
+  loadEvidenceKinds();
+  document.getElementById("evidence-scope").addEventListener("change", function (e) {
+    evParams.scope = e.target.value;
+    evTable.dfirRefresh();
+    loadEvidenceKinds();
+  });
+  evKindSel.addEventListener("change", function (e) {
+    evParams.kind = e.target.value;
+    evTable.dfirRefresh();
+  });
+  document.getElementById("evidence-unknown").addEventListener("change", function (e) {
+    evParams.include_unknown = e.target.checked ? "1" : "0";
+    evTable.dfirRefresh();
+  });
+  window.dfirOnPipelineDone = function () {
+    var scroll = window.dfirPageScroll ? window.dfirPageScroll() : null;
+    try { evTable.dfirRefresh({resetPage: false}); loadEvidenceKinds(); } catch (e) {}
+    if (window.dfirPageRestore) window.dfirPageRestore(scroll);
+  };
+{% elif tab == 'sessions' %}
+  function fmtSessionDuration(t) {
+    var s = Math.round(Number(t || 0));
+    if (s >= 3600) return Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m";
+    if (s >= 60) return Math.floor(s / 60) + "m " + (s % 60) + "s";
+    return s + "s";
+  }
+  function fmtSessionTs(ts) {
+    ts = String(ts || "").replace("T", " ");
+    return ts ? ts.slice(0, 19) : "—";
+  }
+  function sessionRowHtml(d, freeform) {
+    var label = d.llm_label || "";
+    var summ = d.llm_summary || "";
+    var acts = Array.isArray(d.actions) ? d.actions : [];
+    var flagged = Number(d.flagged_count || 0);
+    var host = String(d.host || "").trim();
+    var hs = host.toLowerCase();
+    var hasHost = host && hs !== "(unknown)" && hs !== "unknown" && hs !== "(no host)" && hs !== "(none)";
+    var url;
+    if (freeform) {
+      url = "/cases/" + encodeURIComponent(caseId) + "/timeline?view=all&session_set=freeform&session_id=" + encodeURIComponent(d.session_id);
+    } else {
+      url = "/cases/" + encodeURIComponent(caseId) + "/timeline?view=all" +
+        "&start=" + encodeURIComponent(d.start_ts || "") +
+        "&end=" + encodeURIComponent(d.end_ts || "") +
+        (hasHost ? "&host=" + encodeURIComponent(host) : "&user=" + encodeURIComponent(d.user || ""));
+    }
+    var title = label ? dfirEsc(label) : "Session #" + dfirEsc(d.session_id);
+    var badge = flagged ? ' <span class="badge high">' + flagged + ' flagged</span>' : '';
+    var timeCol = '<div class="session-col session-col-time">' +
+      '<div class="session-time-start mono small" title="' + dfirEsc(d.start_ts || "") + '">' + dfirEsc(fmtSessionTs(d.start_ts)) + '</div>' +
+      '<div class="session-time-end mono small muted" title="' + dfirEsc(d.end_ts || "") + '">→ ' + dfirEsc(fmtSessionTs(d.end_ts)) + '</div>' +
+      '<div class="session-duration" title="Session duration">' + dfirEsc(fmtSessionDuration(d.duration_s)) + '</div>' +
+      '</div>';
+    var actionsHtml = acts.length
+      ? '<ul class="session-action-list">' + acts.map(function (a) { return '<li>' + dfirEsc(a) + '</li>'; }).join("") + '</ul>'
+      : '<div class="session-action-empty small muted">No action bullets recorded.</div>';
+    var actionCol = '<div class="session-col session-col-action">' +
+      '<div class="session-label">' + title + badge + '</div>' + actionsHtml + '</div>';
+    var meta = '<div class="session-meta"><span class="badge" title="' + dfirEsc(host) + '">' + dfirEsc(host || "(no host)") + '</span>' +
+      '<span class="small muted">' + dfirEsc(d.event_count || 0) + ' events</span>' +
+      (d.source_ips ? '<span class="small muted">IP ' + dfirEsc(d.source_ips) + '</span>' : "") + '</div>';
+    var users = d.users || d.user || "";
+    if (users) meta += '<div class="small muted session-users"><strong>Users:</strong> ' + dfirEsc(dfirTruncate(users, 180)) + '</div>';
+    var summaryHtml = summ
+      ? '<div class="session-summary">' + dfirEsc(summ) + '</div>'
+      : '<div class="session-summary muted">No LLM summary yet.</div>';
+    var foot = '<div class="session-foot small muted">' + (freeform ? 'Freeform session #' : 'Session #') + dfirEsc(d.session_id) +
+      ' · Tools: ' + dfirEsc(d.tools || "—") +
+      ' · Sources: ' + dfirEsc(dfirTruncate(d.sources || "—", 70)) +
+      ' &nbsp;·&nbsp; <a href="' + url + '">View events →</a></div>';
+    var detailsCol = '<div class="session-col session-col-details">' + meta + summaryHtml + foot + '</div>';
+    return '<div class="session-row">' + timeCol + actionCol + detailsCol + '</div>';
+  }
+
+  // Standard sessions controller
+  (function () {
+    var feed = document.getElementById("sessions-feed");
+    var moreBtn = document.getElementById("sessions-more");
+    var statusEl = document.getElementById("sessions-status");
+    var hideFs = document.getElementById("sessions-hide-fs");
+    var flaggedOnly = document.getElementById("sessions-flagged-only");
+    var searchEl = document.getElementById("sessions-search");
+    var state = { page: 1, lastPage: 1, total: 0, shown: 0, loading: false, groups: {}, order: [] };
+    function appendRows(rows, reset) {
+      if (reset) {
+        feed.innerHTML = "";
+        state.groups = {};
+        state.order = [];
+      }
+      rows.forEach(function (d) {
+        var host = String(d.host || "").trim();
+        var hs = host.toLowerCase();
+        var hasHost = host && hs !== "(unknown)" && hs !== "unknown" && hs !== "(no host)" && hs !== "(none)";
+        var user = d.user || "(unknown user)";
+        var key = hasHost ? "host:" + host : "user:" + user;
+        var title = hasHost ? host : ("User · " + user);
+        var grp = state.groups[key];
+        if (!grp) {
+          var wrap = document.createElement("div");
+          wrap.className = "session-group";
+          wrap.innerHTML = '<div class="session-group-head"><h3>' + dfirEsc(title) + '</h3>' +
+            '<span class="muted small session-group-meta"></span></div>' +
+            '<div class="session-columns-head"><span>Time (UTC)</span><span>Action</span><span>Details</span></div>' +
+            '<div class="session-group-rows"></div>';
+          feed.appendChild(wrap);
+          grp = { wrap: wrap, rows: wrap.querySelector(".session-group-rows"), meta: wrap.querySelector(".session-group-meta"),
+                  count: 0, flagged: 0, users: {} };
+          state.groups[key] = grp;
+          state.order.push(key);
+        }
+        grp.rows.insertAdjacentHTML("beforeend", sessionRowHtml(d, false));
+        grp.count += 1;
+        grp.flagged += Number(d.flagged_count || 0);
+        String(d.users || d.user || "").split(",").forEach(function (u) {
+          u = u.trim(); if (u) grp.users[u] = true;
+        });
+        grp.meta.textContent = grp.count + " session" + (grp.count === 1 ? "" : "s") +
+          " · " + Object.keys(grp.users).length + " user" + (Object.keys(grp.users).length === 1 ? "" : "s") +
+          (grp.flagged ? " · " + grp.flagged + " flagged" : "");
+      });
+    }
+    function load(reset) {
+      if (state.loading) return;
+      var scroll = window.dfirPageScroll ? window.dfirPageScroll() : null;
+      if (reset) state.page = 1;
+      state.loading = true;
+      var qs = new URLSearchParams();
+      qs.set("set", "standard");
+      qs.set("page", state.page);
+      qs.set("size", 20);
+      qs.set("hide_fs_only", hideFs.checked ? "1" : "0");
+      qs.set("flagged_only", flaggedOnly.checked ? "1" : "0");
+      if (searchEl.value.trim()) qs.set("q", searchEl.value.trim());
+      fetch("/api/cases/" + encodeURIComponent(caseId) + "/sessions?" + qs.toString(), {headers: {Accept: "application/json"}})
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          state.loading = false;
+          var rows = data.data || [];
+          state.total = data.total || 0;
+          state.lastPage = data.last_page || 1;
+          state.shown = reset ? rows.length : state.shown + rows.length;
+          appendRows(rows, !!reset);
+          statusEl.textContent = "Showing " + state.shown + " of " + state.total + " sessions";
+          if (!rows.length && reset) feed.innerHTML = '<div class="empty">No standard sessions yet — sessions are generated after analysis completes.</div>';
+          moreBtn.style.display = state.page < state.lastPage ? "" : "none";
+          if (window.dfirPageRestore) window.dfirPageRestore(scroll);
+        })
+        .catch(function () {
+          state.loading = false;
+          statusEl.textContent = "Failed to load sessions";
+        });
+    }
+    moreBtn.addEventListener("click", function () {
+      if (state.page < state.lastPage) { state.page += 1; load(false); }
+    });
+    hideFs.addEventListener("change", function () { load(true); });
+    flaggedOnly.addEventListener("change", function () { load(true); });
+    var searchTimer = null;
+    searchEl.addEventListener("input", function () {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function () { load(true); }, 250);
+    });
+    window._dfirStandardLoad = load;
+    load(true);
+  })();
+
+  // Freeform LLM sessions controller
+  (function () {
+    var feed = document.getElementById("freeform-sessions-feed");
+    var moreBtn = document.getElementById("freeform-sessions-more");
+    var statusEl = document.getElementById("freeform-sessions-status");
+    var flaggedOnly = document.getElementById("freeform-flagged-only");
+    var searchEl = document.getElementById("freeform-search");
+    var buildBtn = document.getElementById("freeform-build-btn");
+    var buildStatusEl = document.getElementById("freeform-build-status");
+    var state = { page: 1, lastPage: 1, total: 0, shown: 0, loading: false };
+    function renderRows(rows, reset) {
+      if (reset) {
+        feed.innerHTML = '<div class="session-columns-head"><span>Time (UTC)</span><span>Action</span><span>Details</span></div>';
+      }
+      rows.forEach(function (d) { feed.insertAdjacentHTML("beforeend", sessionRowHtml(d, true)); });
+      if (reset && !rows.length) {
+        feed.innerHTML = '<div class="empty">No freeform sessions yet — click <strong>Build sessions</strong> to run the LLM session-builder agent.</div>';
+      }
+    }
+    function load(reset) {
+      if (state.loading) return;
+      var scroll = window.dfirPageScroll ? window.dfirPageScroll() : null;
+      if (reset) state.page = 1;
+      state.loading = true;
+      var qs = new URLSearchParams();
+      qs.set("set", "freeform");
+      qs.set("page", state.page);
+      qs.set("size", 20);
+      qs.set("flagged_only", flaggedOnly.checked ? "1" : "0");
+      if (searchEl.value.trim()) qs.set("q", searchEl.value.trim());
+      fetch("/api/cases/" + encodeURIComponent(caseId) + "/sessions?" + qs.toString(), {headers: {Accept: "application/json"}})
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          state.loading = false;
+          var rows = data.data || [];
+          state.total = data.total || 0;
+          state.lastPage = data.last_page || 1;
+          state.shown = reset ? rows.length : state.shown + rows.length;
+          renderRows(rows, !!reset);
+          statusEl.textContent = "Showing " + state.shown + " of " + state.total + " sessions";
+          moreBtn.style.display = state.page < state.lastPage ? "" : "none";
+          if (window.dfirPageRestore) window.dfirPageRestore(scroll);
+        })
+        .catch(function () {
+          state.loading = false;
+          statusEl.textContent = "Failed to load sessions";
+        });
+    }
+    moreBtn.addEventListener("click", function () {
+      if (state.page < state.lastPage) { state.page += 1; load(false); }
+    });
+    flaggedOnly.addEventListener("change", function () { load(true); });
+    var searchTimer = null;
+    searchEl.addEventListener("input", function () {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function () { load(true); }, 250);
+    });
+
+    var pollTimer = null;
+    var lastBuildStatus = "none";
+    function renderBuildStatus(data) {
+      var text = "";
+      var active = data.status === "queued" || data.status === "running";
+      buildBtn.disabled = active;
+      buildBtn.textContent = active ? "Building…" : "Rebuild sessions";
+      if (data.status === "queued") {
+        text = "Queued · job #" + data.job_id + (data.elapsed ? " (" + data.elapsed + ")" : "");
+      } else if (data.status === "running") {
+        text = "Running · job #" + data.job_id + " · step " + (data.steps || 0) + " / {{ freeform_max_steps }}" +
+          (data.elapsed ? " · elapsed " + data.elapsed : ""); 
+      } else if (data.status === "done") {
+        text = "Last build done · job #" + data.job_id + " · " + (data.sessions || 0) + " session(s)" +
+          (data.elapsed ? " · " + data.elapsed : "");
+      } else if (data.status === "error") {
+        text = "Last build failed · job #" + data.job_id + (data.error ? " · " + data.error : "");
+      } else {
+        text = "No freeform build yet.";
+      }
+      var html = dfirEsc(text);
+      if (data.job_id) html += ' · <a href="/jobs/' + encodeURIComponent(data.job_id) + '">Open job detail →</a>';
+      buildStatusEl.innerHTML = html;
+    }
+    function pollBuild(force) {
+      return fetch("/api/cases/" + encodeURIComponent(caseId) + "/sessions/freeform/status", {headers: {Accept: "application/json"}})
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          renderBuildStatus(data);
+          var active = data.status === "queued" || data.status === "running";
+          if (active) {
+            clearTimeout(pollTimer);
+            pollTimer = setTimeout(function () { pollBuild(false); }, 3000);
+          } else {
+            if (!force && (lastBuildStatus === "queued" || lastBuildStatus === "running") && data.status === "done") {
+              load(true);
+            }
+            if (data.status === "none") buildBtn.textContent = "Build sessions";
+          }
+          lastBuildStatus = data.status;
+          return data;
+        })
+        .catch(function () { buildBtn.disabled = false; return null; });
+    }
+    buildBtn.addEventListener("click", function () {
+      buildBtn.disabled = true;
+      buildBtn.textContent = "Starting…";
+      fetch("/cases/" + encodeURIComponent(caseId) + "/sessions/build", {method: "POST", headers: {Accept: "application/json"}})
+        .then(function (r) { return r.json(); })
+        .then(function () { lastBuildStatus = "queued"; pollBuild(true); })
+        .catch(function () { buildBtn.disabled = false; buildBtn.textContent = "Build sessions"; buildStatusEl.textContent = "Failed to start build"; });
+    });
+    window._dfirFreeformRefresh = function () { load(true); pollBuild(true); };
+    load(true);
+    pollBuild(true);
+  })();
+
+  // Narrow-screen view tabs (wide screens show both panes side by side)
+  (function () {
+    var tabs = document.querySelectorAll("#sessions-view-tabs a");
+    var panes = document.querySelectorAll(".sessions-compare .session-pane");
+    Array.prototype.forEach.call(tabs, function (tab) {
+      tab.addEventListener("click", function (e) {
+        e.preventDefault();
+        var view = tab.getAttribute("data-session-view");
+        Array.prototype.forEach.call(tabs, function (t) { t.classList.toggle("active", t === tab); });
+        Array.prototype.forEach.call(panes, function (p) {
+          p.classList.toggle("active-pane", p.getAttribute("data-pane") === view);
+        });
+      });
+    });
+  })();
+  window.dfirOnPipelineDone = function () {
+    if (window._dfirStandardLoad) window._dfirStandardLoad(true);
+    if (window._dfirFreeformRefresh) window._dfirFreeformRefresh();
+  };
+{% endif %}
+})();
+</script>
+{% endif %}
+<script>
+document.body.addEventListener("dfirPipelineDone", function () {
+  if (window.dfirOnPipelineDone) {
+    try { window.dfirOnPipelineDone(); } catch (e) {}
+  }
+});
+
+</script>
+{% endblock %}

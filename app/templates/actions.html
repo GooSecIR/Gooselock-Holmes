@@ -1,0 +1,462 @@
+{% extends "base.html" %}
+{% block title %}Actions — Case {{ case.id }}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ case.id }}">{{ case.id }}</a></div>
+{% include "_case_page_header.html" %}
+{% set active_tab = 'timeline' %}
+{% include "_case_tabs.html" %}
+
+<h2 style="margin-top:18px;">Timeline</h2>
+{% set filt = '&q=' ~ (q|urlencode) ~ '&host=' ~ (host|urlencode) ~ '&user=' ~ (user|urlencode) %}
+<div class="tabs actions-view-tabs">
+  <a class="tab-actions {{ 'active' if view == 'actions' else '' }}" href="/cases/{{ case.id }}/actions?view=actions&mode={{ mode }}{{ filt }}">Actions</a>
+  <a class="tab-evidence {{ 'active' if view == 'evidence' else '' }}" href="/cases/{{ case.id }}/actions?view=evidence&mode={{ mode }}{{ filt }}">Evidence</a>
+  <a class="tab-flags {{ 'active' if view == 'flags' else '' }}" href="/cases/{{ case.id }}/actions?view=flags&mode=all{{ filt }}">Flags</a>
+  <a class="tab-detections {{ 'active' if view == 'detections' else '' }}" href="/cases/{{ case.id }}/actions?view=detections&mode=all{{ filt }}">Detections</a>
+</div>
+{% if view == 'actions' %}
+<div class="tabs actions-mode-tabs">
+  <a class="tab-all {{ 'active' if mode == 'all' else '' }}" href="/cases/{{ case.id }}/actions?view=actions&mode=all{{ filt }}">All actions</a>
+  <a class="tab-condensed {{ 'active' if mode == 'condensed' else '' }}" href="/cases/{{ case.id }}/actions?view=actions&mode=condensed{{ filt }}">Condensed</a>
+</div>
+{% endif %}
+
+<div class="filters">
+  <form method="get" action="/cases/{{ case.id }}/actions" style="display:flex; gap:8px; width:100%; flex-wrap:wrap; align-items:center;">
+    <input type="hidden" name="view" value="{{ view }}">
+    <input type="hidden" name="mode" value="{{ mode }}">
+    <input type="search" name="q" value="{{ q }}" placeholder="Search action, target, host, user, source…" style="flex:1; min-width:220px; max-width:420px;">
+    <input type="text" name="host" value="{{ host }}" placeholder="host" style="max-width:170px;">
+    <input type="text" name="user" value="{{ user }}" placeholder="user" style="max-width:180px;">
+    <button class="btn" type="submit">Filter</button>
+    {% if q or host or user %}<a class="btn secondary" href="/cases/{{ case.id }}/actions?view={{ view }}&mode={{ mode }}">Clear filters</a>{% endif %}
+  </form>
+</div>
+
+<div class="table-controls actions-controls">
+  <span class="muted small" id="actions-meta">Loading…</span>
+  <span style="flex:1;"></span>
+  {% if view == 'evidence' %}
+  <label><input type="checkbox" id="actions-show-mft"> Show linked MFT/filesystem metadata</label>
+  {% endif %}
+  {% if action_narrator_enabled %}<button class="btn secondary" id="actions-narrate-btn" type="button">Narrate actions</button>{% endif %}
+  <button class="btn secondary" id="actions-rebuild-btn" type="button">Rebuild actions</button>
+  <span class="muted small" id="actions-build-status"></span>
+  <span class="muted small" id="actions-narrator-status"></span>
+</div>
+
+{% if view == 'evidence' %}
+<div class="small muted" style="margin:6px 0 10px;">Evidence linked to actions, grouped per action. The <strong>Deprecated</strong> tab keeps the legacy raw timeline with every MFT row.</div>
+<div id="actions-evidence-feed"></div>
+{% else %}
+<div id="actions-feed" class="act-stream"></div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/tables.js?v=2"></script>
+<script>
+(function () {
+  var caseId = {{ case.id|tojson }};
+  var view = {{ view|tojson }};
+  var mode = {{ mode|tojson }};
+  var focus = {{ focus|tojson }};
+  var feed = document.getElementById("actions-feed");
+  var evidenceFeed = document.getElementById("actions-evidence-feed");
+  var metaEl = document.getElementById("actions-meta");
+  var buildBtn = document.getElementById("actions-rebuild-btn");
+  var narrateBtn = document.getElementById("actions-narrate-btn");
+  var buildStatusEl = document.getElementById("actions-build-status");
+  var narratorStatusEl = document.getElementById("actions-narrator-status");
+  var showMft = document.getElementById("actions-show-mft");
+
+  function esc(s) { return window.dfirEsc ? dfirEsc(s) : String(s == null ? "" : s); }
+  function trunc(s, n) { return window.dfirTruncate ? dfirTruncate(s, n) : String(s || "").slice(0, n); }
+  function badge(sev, text) {
+    var s = String(sev || "info").toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    return '<span class="badge ' + s + '">' + esc(text || s) + '</span>';
+  }
+  function timeOf(ts) {
+    ts = String(ts || "");
+    if (!ts) return "—";
+    var m = ts.match(/(\d{2}:\d{2}:\d{2})/);
+    return m ? m[1] : ts.slice(-12);
+  }
+  function dayOf(ts) { return String(ts || "").slice(0, 10) || "(no date)"; }
+  function fmtTs(ts) {
+    ts = String(ts || "").replace("T", " ");
+    return ts ? ts.slice(0, 19) : "—";
+  }
+  function flagHtml(d) {
+    var flags = Array.isArray(d.flags) ? d.flags : [];
+    if (!flags.length) return "";
+    var html = '<div class="act-flags">';
+    flags.slice(0, 3).forEach(function (f) {
+      var src = f.source === "session_agent" ? "Session agent" : (f.source === "finding" ? "Finding" : (f.source || "Flag"));
+      html += '<div class="act-flag">' + badge(f.severity || "info") + ' <span class="badge">' + esc(src) + '</span> ' +
+        '<strong>' + esc(trunc(f.title || "", 150)) + '</strong>';
+      if (f.rationale) html += ' <span class="muted">— ' + esc(trunc(f.rationale, 180)) + '</span>';
+      html += '</div>';
+    });
+    if (flags.length > 3) html += '<div class="small muted">+ ' + (flags.length - 3) + ' more flag(s)</div>';
+    html += '</div>';
+    return html;
+  }
+
+  function actionRowHtml(d, opts) {
+    opts = opts || {};
+    var id = d.action_id;
+    var isGroup = !!d.is_group;
+    var canExpand = isGroup || d.action_type !== "web_browse" || (d.details && d.details.pages && d.details.pages.length);
+    var sev = d.severity || "info";
+    var meta = [];
+    if (d.host) meta.push(d.host);
+    if (d.user) meta.push(d.user);
+    if (d.session_id && !isGroup) meta.push("session #" + d.session_id);
+    meta.push((d.evidence_count || 0) + " evidence");
+    if (d.sources) meta.push(trunc(d.sources, 100));
+    var flags = flagHtml(d);
+    var displayTitle = d.llm_title || d.title || "Activity";
+    var displaySummary = d.llm_summary || d.summary || "";
+    var childHtml = "";
+    if (isGroup && Array.isArray(d.children) && d.children.length) {
+      childHtml = '<div class="act-children" hidden>' + d.children.map(function (c) { return actionRowHtml(c, {child: true}); }).join("") + '</div>';
+    }
+    return '<div class="act-item' + (d.benign ? " benign" : "") + (isGroup ? " act-group" : "") + '" data-action-id="' + esc(id || "") + '" data-group="' + (isGroup ? "1" : "0") + '">' +
+        '<div class="act-time mono" title="' + esc(d.start_ts || "") + '">' + esc(timeOf(d.start_ts)) + '</div>' +
+        '<div class="act-rail"><span class="act-dot lvl-' + esc(sev) + '"></span></div>' +
+        '<div class="act-card">' +
+          '<div class="act-headline">' +
+            '<span class="act-title" title="' + esc(d.title || "") + '">' + esc(displayTitle) + '</span>' +
+            '<span class="act-badges">' +
+              '<span class="act-type badge">' + esc(d.action_type || "activity") + '</span>' +
+              badge(sev, sev) +
+              (d.benign ? '<span class="badge benign">benign</span>' : '') +
+              (isGroup ? '<span class="badge">routine</span>' : '') +
+              (d.llm_title ? '<span class="badge" title="Optional LLM wording pass; deterministic action unchanged">LLM narration</span>' : '') +
+            '</span>' +
+          '</div>' +
+          (displaySummary ? '<div class="act-summary">' + esc(trunc(displaySummary, 320)) + '</div>' : '') +
+          '<div class="act-meta small muted">' + meta.map(esc).join(" · ") + '</div>' +
+          flags +
+          (canExpand ? '<button type="button" class="tl-toggle act-toggle">' + (isGroup ? 'Expand ▾' : 'Details ▾') + '</button>' : '') +
+          childHtml +
+          '<div class="act-details" hidden></div>' +
+        '</div>' +
+      '</div>';
+  }
+
+  function appendWithDayHeaders(container, items, renderFn) {
+    var lastDay = null;
+    var html = "";
+    items.forEach(function (d) {
+      var day = dayOf(d.start_ts);
+      if (day !== lastDay) {
+        html += '<div class="act-day">' + esc(day) + ' UTC</div>';
+        lastDay = day;
+      }
+      html += renderFn(d);
+    });
+    container.innerHTML = html;
+  }
+
+  function pagesHtml(pages) {
+    if (!Array.isArray(pages) || !pages.length) return "";
+    var html = '<div class="act-pages"><div class="small muted" style="margin-bottom:3px;">Pages / visits in this action</div><ol>';
+    pages.forEach(function (p) {
+      html += '<li><span class="mono small">' + esc(timeOf(p.timestamp)) + '</span> ' +
+        '<strong>' + esc(p.title || p.url || "") + '</strong>' +
+        '<div class="mono small muted act-url">' + esc(p.url || "") + '</div>' +
+        '<span class="small muted">event ' + esc(p.event_id) + '</span></li>';
+    });
+    html += '</ol></div>';
+    return html;
+  }
+
+  function runsHtml(details) {
+    if (!details) return "";
+    var runs = Array.isArray(details.runs) ? details.runs : [];
+    if (!runs.length) return "";
+    var html = '<div class="act-runs"><div class="small muted" style="margin-bottom:3px;">Execution evidence</div><ul>';
+    runs.forEach(function (r) {
+      html += '<li><span class="mono small">' + esc(timeOf(r.timestamp)) + '</span> ' +
+        '<span class="mono small">' + esc(r.proc || "") + '</span>' +
+        (r.cmdline ? '<div class="mono small muted">' + esc(trunc(r.cmdline, 320)) + '</div>' : '') +
+        (r.parent ? '<div class="small muted">parent: ' + esc(trunc(r.parent, 220)) + '</div>' : '') +
+        (r.pid ? '<span class="small muted">PID ' + esc(r.pid) + '</span>' : '') + '</li>';
+    });
+    html += '</ul></div>';
+    return html;
+  }
+
+  function evidenceHtml(evidence) {
+    if (!Array.isArray(evidence) || !evidence.length) return '<div class="small muted">No linked evidence rows.</div>';
+    var html = '<div class="act-evidence"><div class="small muted" style="margin-bottom:3px;">Supporting events (' + evidence.length + ')</div>';
+    evidence.forEach(function (e) {
+      html += '<div class="act-ev-row">' +
+        '<span class="mono small act-ev-time" title="' + esc(e.timestamp) + '">' + esc(timeOf(e.timestamp)) + '</span>' +
+        '<span class="badge">' + esc(e.tool || "") + '</span> ' +
+        '<span class="small muted">' + esc(e.source || "") + '</span> ' +
+        (e.event_id ? '<span class="small muted">event ' + esc(e.event_id) + '</span>' : '') +
+        (e.host ? '<span class="small muted">' + esc(e.host) + '</span>' : '') +
+        '<div class="act-ev-msg small">' + esc(trunc(e.message || "", 500)) + '</div>' +
+        '<div class="small muted mono">id ' + esc(e.id) + '</div>' +
+      '</div>';
+    });
+    html += '</div>';
+    return html;
+  }
+
+  function detailHtml(d) {
+    var html = "";
+    if (d.llm_title) {
+      html += '<div class="small muted" style="margin-bottom:5px;">Deterministic action: <strong>' + esc(d.title || "") + '</strong>' +
+        (d.summary ? ' — ' + esc(trunc(d.summary, 300)) : '') + '</div>';
+    }
+    if (d.details && d.details.pages) html += pagesHtml(d.details.pages);
+    if (d.details) html += runsHtml(d.details);
+    if (d.details && d.details.domain) html += '<div class="small muted">Domain: <span class="mono">' + esc(d.details.domain) + '</span></div>';
+    if (d.details && d.details.url) html += '<div class="small muted">URL: <span class="mono">' + esc(trunc(d.details.url, 500)) + '</span></div>';
+    if (d.details && d.details.path) html += '<div class="small muted">Path: <span class="mono">' + esc(d.details.path) + '</span></div>';
+    if (d.details && d.details.hash) html += '<div class="small muted">Hash: <span class="mono">' + esc(d.details.hash) + '</span></div>';
+    html += evidenceHtml(d.evidence || []);
+    return html;
+  }
+
+  function bindExpand(container) {
+    Array.prototype.forEach.call(container.querySelectorAll(".act-toggle"), function (btn) {
+      if (btn._bound) return;
+      btn._bound = true;
+      btn.addEventListener("click", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        var item = btn.closest(".act-item");
+        if (!item) return;
+        if (item.getAttribute("data-group") === "1") {
+          var kids = item.querySelector(":scope > .act-card > .act-children");
+          if (!kids) return;
+          kids.hidden = !kids.hidden;
+          btn.textContent = kids.hidden ? "Expand ▾" : "Collapse ▴";
+          if (!kids.hidden) bindExpand(kids);
+          return;
+        }
+        var det = item.querySelector(":scope > .act-card > .act-details");
+        if (!det) return;
+        if (!det.hidden) { det.hidden = true; btn.textContent = "Details ▾"; return; }
+        det.hidden = false;
+        btn.textContent = "Details ▴";
+        var aid = item.getAttribute("data-action-id");
+        if (!aid) return;
+        if (det.getAttribute("data-loaded") === "1") return;
+        det.innerHTML = '<div class="small muted">Loading evidence…</div>';
+        fetch("/api/cases/" + encodeURIComponent(caseId) + "/actions/" + encodeURIComponent(aid), {headers: {Accept: "application/json"}})
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            det.innerHTML = detailHtml(data);
+            det.setAttribute("data-loaded", "1");
+            bindExpand(det);
+          })
+          .catch(function () { det.innerHTML = '<div class="muted small">Failed to load evidence.</div>'; });
+      });
+    });
+  }
+
+  function captureActionExpansion() {
+    var open = [];
+    feed.querySelectorAll(".act-item").forEach(function (item) {
+      var id = item.getAttribute("data-action-id");
+      if (!id) return;
+      var card = item.querySelector(":scope > .act-card");
+      var kids = card ? card.querySelector(":scope > .act-children") : null;
+      var det = card ? card.querySelector(":scope > .act-details") : null;
+      if ((kids && !kids.hidden) || (det && !det.hidden)) {
+        open.push({
+          id: id,
+          group: item.getAttribute("data-group") === "1",
+          children: !!(kids && !kids.hidden),
+          details: !!(det && !det.hidden)
+        });
+      }
+    });
+    return open;
+  }
+  function restoreActionExpansion(open) {
+    if (!open || !open.length) return;
+    open.forEach(function (s) {
+      var item = null;
+      feed.querySelectorAll(".act-item").forEach(function (candidate) {
+        if (!item && candidate.getAttribute("data-action-id") === s.id) item = candidate;
+      });
+      if (!item) return;
+      var card = item.querySelector(":scope > .act-card");
+      var btn = card ? card.querySelector(":scope > .act-toggle") : null;
+      if (!btn) return;
+      if (s.group) {
+        var kids = card.querySelector(":scope > .act-children");
+        if (s.children && kids && kids.hidden) btn.click();
+      } else {
+        var det = card.querySelector(":scope > .act-details");
+        if (s.details && det && det.hidden) btn.click();
+      }
+    });
+  }
+
+  function loadActions() {
+    if (!feed) return;
+    var scroll = window.dfirPageScroll ? window.dfirPageScroll() : null;
+    metaEl.textContent = "Loading actions…";
+    var qs = new URLSearchParams();
+    qs.set("mode", mode);
+    qs.set("view", view);
+    var form = document.querySelector(".filters form");
+    if (form) {
+      var fd = new FormData(form);
+      ["q", "host", "user"].forEach(function (k) { if (fd.get(k)) qs.set(k, fd.get(k)); });
+    }
+    fetch("/api/cases/" + encodeURIComponent(caseId) + "/actions?" + qs.toString(), {headers: {Accept: "application/json"}})
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        var items = data.items || [];
+        metaEl.textContent = items.length + " item" + (items.length === 1 ? "" : "s") +
+          (mode === "condensed" && view === "actions" ? " (benign activity grouped; expand to verify)" : "");
+        var expanded = captureActionExpansion();
+        if (!items.length) {
+          feed.innerHTML = '<div class="empty">No actions yet. Click <strong>Rebuild actions</strong> to build the action timeline for this case.</div>';
+          if (window.dfirPageRestore) window.dfirPageRestore(scroll);
+          return;
+        }
+        // Render day headers outside action row; for condensed groups use start_ts.
+        var html = "";
+        var lastDay = null;
+        items.forEach(function (d) {
+          var day = dayOf(d.start_ts);
+          if (day !== lastDay) { html += '<div class="act-day">' + esc(day) + ' UTC</div>'; lastDay = day; }
+          html += actionRowHtml(d);
+        });
+        feed.innerHTML = html;
+        bindExpand(feed);
+        restoreActionExpansion(expanded);
+        if (focus) {
+          var el = feed.querySelector('[data-action-id="' + focus + '"]');
+          if (el) { el.scrollIntoView({block: "center"}); el.classList.add("act-focus"); }
+        }
+        if (window.dfirPageRestore) window.dfirPageRestore(scroll);
+      })
+      .catch(function () { metaEl.textContent = "Failed to load actions."; });
+  }
+
+  function loadEvidence() {
+    if (!evidenceFeed) return;
+    var scroll = window.dfirPageScroll ? window.dfirPageScroll() : null;
+    metaEl.textContent = "Loading evidence…";
+    var qs = new URLSearchParams();
+    qs.set("show_mft", showMft && showMft.checked ? "1" : "0");
+    fetch("/api/cases/" + encodeURIComponent(caseId) + "/actions/evidence?" + qs.toString(), {headers: {Accept: "application/json"}})
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        var groups = data.groups || [];
+        metaEl.textContent = groups.length + " action evidence group" + (groups.length === 1 ? "" : "s") +
+          " · " + (data.total_evidence || 0) + " event" + ((data.total_evidence || 0) === 1 ? "" : "s");
+        if (!groups.length) {
+          evidenceFeed.innerHTML = '<div class="empty">No linked action evidence yet.</div>';
+          if (window.dfirPageRestore) window.dfirPageRestore(scroll);
+          return;
+        }
+        var html = "";
+        groups.forEach(function (g) {
+          html += '<div class="act-ev-group">' +
+            '<div class="act-ev-head"><span class="mono small">' + esc(timeOf(g.start_ts)) + '</span> ' +
+            badge(g.severity || "info") + ' <strong>' + esc(g.title || "") + '</strong> ' +
+            '<span class="small muted">' + esc(g.host || "") + (g.user ? " · " + esc(g.user) : "") +
+            ' · ' + (g.evidence || []).length + ' event(s) · ' + esc(g.tools || "") + '</span></div>' +
+            '<div class="act-ev-body">' +
+            (g.evidence || []).map(function (e) {
+              return '<div class="act-ev-row"><span class="mono small act-ev-time">' + esc(timeOf(e.timestamp)) + '</span>' +
+                ' <span class="badge">' + esc(e.tool || "") + '</span> <span class="small muted">' + esc(e.source || "") + '</span>' +
+                ' <span class="small muted">' + esc(e.host || "") + (e.user ? " · " + esc(e.user) : "") + '</span>' +
+                '<div class="act-ev-msg small">' + esc(trunc(e.message || "", 520)) + '</div>' +
+                '<div class="small muted mono">event ' + esc(e.id) + (e.event_id ? ' · eid ' + esc(e.event_id) : '') + '</div></div>';
+            }).join("") +
+            '</div></div>';
+        });
+        evidenceFeed.innerHTML = html;
+        if (window.dfirPageRestore) window.dfirPageRestore(scroll);
+      })
+      .catch(function () { metaEl.textContent = "Failed to load evidence."; });
+  }
+
+  var pollTimer = null;
+  var pollActive = false;
+  var pollNarrActive = false;
+  function pollStatus(force) {
+    return fetch("/api/cases/" + encodeURIComponent(caseId) + "/actions/status", {headers: {Accept: "application/json"}})
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        var active = data.status === "queued" || data.status === "running";
+        buildBtn.disabled = active;
+        buildBtn.textContent = active ? "Building…" : "Rebuild actions";
+        var text = "";
+        if (data.status === "none") text = (data.actions ? ("Built: " + data.actions + " actions / " + (data.sessions || 0) + " sessions") : "No action build yet.");
+        else if (data.status === "queued") text = "Queued · job #" + data.job_id;
+        else if (data.status === "running") text = "Building · job #" + data.job_id + (data.elapsed ? " · " + data.elapsed : "");
+        else if (data.status === "done") text = "Built · job #" + data.job_id + " · " + (data.actions || 0) + " actions / " + (data.sessions || 0) + " sessions" + (data.elapsed ? " · " + data.elapsed : "");
+        else if (data.status === "error") text = "Build failed · job #" + data.job_id + (data.error ? " · " + trunc(data.error, 120) : "");
+        buildStatusEl.innerHTML = esc(text) + (data.job_id ? ' · <a href="/jobs/' + encodeURIComponent(data.job_id) + '">Open job →</a>' : "");
+        var nactive = data.narrator_status === "queued" || data.narrator_status === "running";
+        if (narrateBtn) {
+          narrateBtn.disabled = nactive;
+          narrateBtn.textContent = nactive ? "Narrating…" : "Narrate actions";
+        }
+        if (narratorStatusEl) {
+          var ntext = "";
+          if (data.narrator_status === "queued") ntext = "Narration queued · job #" + data.narrator_job_id;
+          else if (data.narrator_status === "running") ntext = "Narrating · job #" + data.narrator_job_id + (data.narrator_elapsed ? " · " + data.narrator_elapsed : "");
+          else if (data.narrator_status === "done") ntext = "Narrated " + (data.narrated || 0) + " action(s) / " + (data.narrated_sessions || 0) + " session(s) · job #" + data.narrator_job_id + (data.narrator_elapsed ? " · " + data.narrator_elapsed : "");
+          else if (data.narrator_status === "error") ntext = "Narration failed · job #" + data.narrator_job_id + (data.narrator_error ? " · " + trunc(data.narrator_error, 100) : "");
+          else if (data.narrated) ntext = "Narrated: " + data.narrated + " action(s) / " + (data.narrated_sessions || 0) + " session(s)";
+          narratorStatusEl.innerHTML = esc(ntext) + (data.narrator_job_id ? ' · <a href="/jobs/' + encodeURIComponent(data.narrator_job_id) + '">Open job →</a>' : "");
+        }
+        if (active || nactive) {
+          clearTimeout(pollTimer);
+          pollTimer = setTimeout(function () { pollStatus(false); }, 2500);
+        }
+        if ((!active && pollActive) || (!nactive && pollNarrActive)) {
+          if (view === "evidence") loadEvidence(); else loadActions();
+        }
+        pollActive = active;
+        pollNarrActive = nactive;
+        return data;
+      })
+      .catch(function () { buildBtn.disabled = false; });
+  }
+
+  if (narrateBtn) {
+    narrateBtn.addEventListener("click", function () {
+      narrateBtn.disabled = true;
+      narrateBtn.textContent = "Starting…";
+      fetch("/cases/" + encodeURIComponent(caseId) + "/actions/narrate", {method: "POST", headers: {Accept: "application/json"}})
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d.error) { narratorStatusEl.textContent = d.error; narrateBtn.disabled = false; narrateBtn.textContent = "Narrate actions"; return; }
+          pollStatus(false);
+        })
+        .catch(function () { narrateBtn.disabled = false; narrateBtn.textContent = "Narrate actions"; narratorStatusEl.textContent = "Failed to start narration"; });
+    });
+  }
+  if (buildBtn) {
+    buildBtn.addEventListener("click", function () {
+      buildBtn.disabled = true;
+      buildBtn.textContent = "Starting…";
+      fetch("/cases/" + encodeURIComponent(caseId) + "/actions/build", {method: "POST", headers: {Accept: "application/json"}})
+        .then(function (r) { return r.json(); })
+        .then(function () { pollStatus("reload"); })
+        .catch(function () { buildBtn.disabled = false; buildBtn.textContent = "Rebuild actions"; buildStatusEl.textContent = "Failed to start build"; });
+    });
+  }
+  if (showMft) showMft.addEventListener("change", loadEvidence);
+
+  if (view === "evidence") loadEvidence(); else loadActions();
+  pollStatus(false);
+})();
+</script>
+{% endblock %}

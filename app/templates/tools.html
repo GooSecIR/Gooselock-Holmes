@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Tools — Gooselock Holmes{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Tools</h1>
+    <div class="muted small">
+      {{ available }} of {{ total_tools }} registered tools are available to the server (Docker image present locally).
+      Tool containers run isolated; see the README for isolation details.
+    </div>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Tool</th>
+        <th>Status</th>
+        <th>Image</th>
+        <th>Description</th>
+        <th>Parameters</th>
+        <th>Limits / access</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in tools %}
+      <tr>
+        <td><strong class="mono">{{ thor_label if t.name == 'thor-lite' else t.name }}</strong>{% if t.name == 'thor-lite' %}<div class="muted small">tool id: thor-lite</div>{% endif %}</td>
+        <td>
+          {% if t.available %}
+            <span class="badge ready">available</span>
+          {% else %}
+            <span class="badge error">unavailable</span>
+          {% endif %}
+        </td>
+        <td class="mono small">{{ t.image }}</td>
+        <td class="small" style="max-width: 480px;">{{ t.description }}</td>
+        <td class="small" style="max-width: 420px;">
+          {% if t.params %}
+            <ul style="margin:0; padding-left:16px;">
+              {% for p in t.params %}
+                <li class="mono small">{{ p }}</li>
+              {% endfor %}
+            </ul>
+          {% else %}
+            <span class="muted">—</span>
+          {% endif %}
+        </td>
+        <td class="small">
+          mem {{ t.memory }}<br>
+          {{ t.cpus }} CPU<br>
+          {{ t.timeout_label }}<br>
+          network: {{ t.network }}<br>
+          evidence mount: {{ "yes" if t.mount_evidence else "no" }}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">No tools registered.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="muted small" style="margin-top:12px;">
+  Availability is checked from the local Docker daemon. New tools are added by creating
+  <code>platform/tools/&lt;name&gt;/manifest.json</code> and building the image.
+</div>
+{% endblock %}

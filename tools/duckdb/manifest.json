@@ -1,0 +1,13 @@
+{
+  "name": "duckdb",
+  "description": "Run read-only SQL (DuckDB dialect) directly over evidence files. Pass input_artifact_ids of files (xlsx, csv, tsv, json/jsonl, parquet, sqlite .db/.sqlite) which are exposed as views named after the file stem (e.g. 'users' -> SELECT * FROM users). For sqlite, each table is exposed as <stem>__<table> (and <stem> if single table). Results are printed and saved to /output/result.json.",
+  "image": "dfir-tool-duckdb:latest",
+  "args": [],
+  "params": {
+    "sql": {"type": "string", "required": true, "description": "Single read-only SELECT/WITH query over the input views"},
+    "max_rows": {"type": "integer", "default": 200, "description": "Maximum result rows (cap 1000)"}
+  },
+  "memory": "2g",
+  "cpus": 1,
+  "timeout": 300
+}

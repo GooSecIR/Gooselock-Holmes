@@ -1,0 +1,33 @@
+{
+  "name": "mysql-dump",
+  "description": "Import a plain-text MySQL/MariaDB SQL dump into an ephemeral local MariaDB server (Unix socket only, no network), then list databases/tables/columns or run one read-only SELECT/WITH/SHOW/DESCRIBE/EXPLAIN query. Writes /output/result.json. Use extracted .sql artifacts (extract .sql.gz/.zip first). Optional database parameter selects the schema when a dump contains multiple. Set persist=true when repeated SQL analysis is likely; this writes a reusable SQLite snapshot plus table-mapping JSON as output artifacts.",
+  "image": "dfir-tool-mysql-dump:latest",
+  "args": [
+    "/tool/mysql_dump.py",
+    "{input}"
+  ],
+  "params": {
+    "sql": {
+      "type": "string",
+      "description": "Optional single read-only SELECT/WITH/SHOW/DESCRIBE/EXPLAIN query"
+    },
+    "database": {
+      "type": "string",
+      "description": "Optional database name when the dump contains multiple"
+    },
+    "max_rows": {
+      "type": "integer",
+      "default": 200,
+      "description": "Max rows returned (cap 1000)"
+    },
+    "persist": {
+      "type": "boolean",
+      "default": false,
+      "description": "If true, also write a normalized SQLite snapshot (/output/dump_snapshot.sqlite + dump_snapshot.json table mapping) for repeated read-only queries with db-reader/duckdb instead of re-importing the dump."
+    }
+  },
+  "memory": "2g",
+  "cpus": 2,
+  "timeout": 900,
+  "scratch": true
+}

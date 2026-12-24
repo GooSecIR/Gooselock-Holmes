@@ -1,0 +1,12 @@
+{
+  "name": "recmd",
+  "description": "Registry hive parser with RECmd batch mode (Eric Zimmerman RECmd). Pass one registry hive artifact. Writes CSV output under /output. Batch defaults to DFIRBatch.reb.",
+  "image": "dfir-tool-eztools:latest",
+  "args": ["dotnet", "/opt/eztools/RECmd/RECmd.dll", "-f", "{input}", "--bn", "/opt/eztools/RECmd/BatchExamples/{batch}", "--csv", "/output"],
+  "params": {
+    "batch": {"type": "string", "default": "DFIRBatch.reb", "description": "Batch file in RECmd/BatchExamples (e.g. DFIRBatch.reb, BasicSystemInfo.reb, InstalledSoftware.reb, RegistryASEPs.reb)"}
+  },
+  "memory": "2g",
+  "cpus": 1,
+  "timeout": 900
+}

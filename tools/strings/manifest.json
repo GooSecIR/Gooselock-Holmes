@@ -1,0 +1,12 @@
+{
+  "name": "strings",
+  "description": "Extract printable strings from a binary/file. Output saved to /output/output.txt. Use grep/ripgrep or pandas/duckdb for large results.",
+  "image": "dfir-tool-strings:latest",
+  "args": ["/tool/wrap.sh", "strings", "-a", "-n", "{min_len}", "{input}"],
+  "params": {
+    "min_len": {"type": "integer", "default": 6, "description": "Minimum string length"}
+  },
+  "memory": "1g",
+  "cpus": 1,
+  "timeout": 300
+}

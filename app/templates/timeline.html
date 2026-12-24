@@ -1,0 +1,321 @@
+{% extends "base.html" %}
+{% block title %}Timeline — Case {{ case.id }}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ case.id }}">{{ case.id }}</a></div>
+{% include "_case_page_header.html" %}
+{% set active_tab = 'timeline' %}
+{% include "_case_tabs.html" %}
+<h2 style="margin-top:18px;">Timeline</h2>
+
+{% set filt = 'q=' ~ (q|urlencode) ~ '&host=' ~ (host|urlencode) ~ '&user=' ~ (user|urlencode) ~ '&start=' ~ (start|urlencode) ~ '&end=' ~ (end|urlencode) ~ '&tool=' ~ (tool|urlencode) ~ '&session_set=' ~ (session_set|urlencode) ~ '&session_id=' ~ (session_id|urlencode) ~ ('&show_epoch=1' if not ignore_epoch else '') %}
+<div class="tabs" style="align-items:center;">
+  <a class="{{ 'active' if view == 'ai' else '' }}" href="/cases/{{ case.id }}/timeline?view=ai&mode={{ mode }}&{{ filt }}">AI-flagged ({{ flagged_count }})</a>
+  <a class="{{ 'active' if view == 'detections' else '' }}" href="/cases/{{ case.id }}/timeline?view=detections&mode={{ mode }}&{{ filt }}">Detections</a>
+  <a class="{{ 'active' if view == 'all' else '' }}" href="/cases/{{ case.id }}/timeline?view=all&mode={{ mode }}&{{ filt }}">All events</a>
+  <span style="margin-left:auto; display:inline-flex; gap:4px;">
+    <a class="{{ 'active' if mode == 'stream' else '' }}" href="/cases/{{ case.id }}/timeline?view={{ view }}&mode=stream&{{ filt }}">Stream</a>
+    <a class="{{ 'active' if mode == 'table' else '' }}" href="/cases/{{ case.id }}/timeline?view={{ view }}&mode=table&{{ filt }}">Table</a>
+  </span>
+</div>
+
+{% if session_set == 'freeform' and session_id %}
+<div class="card small" style="padding:8px 12px;">
+  Showing events in <strong>LLM freeform session #{{ session_id }}</strong>.
+  <a href="/cases/{{ case.id }}?tab=sessions">Back to sessions →</a>
+</div>
+{% endif %}
+<div class="filters">
+  <form method="get" action="/cases/{{ case.id }}/timeline" style="display:flex; gap:8px; width:100%; flex-wrap:wrap; align-items:center;">
+    <input type="hidden" name="view" value="{{ view }}">
+    <input type="hidden" name="mode" value="{{ mode }}">
+    {% if session_set %}<input type="hidden" name="session_set" value="{{ session_set }}">{% endif %}
+    {% if session_id %}<input type="hidden" name="session_id" value="{{ session_id }}">{% endif %}
+    {% if start %}<input type="hidden" name="start" value="{{ start }}">{% endif %}
+    {% if end %}<input type="hidden" name="end" value="{{ end }}">{% endif %}
+    <input type="search" name="q" value="{{ q }}" placeholder="Search message, source, host, user, IP, level…" style="flex:1; min-width:220px; max-width:420px;">
+    <input type="text" name="host" value="{{ host }}" placeholder="host" style="max-width:170px;">
+    <input type="text" name="user" value="{{ user }}" placeholder="user" style="max-width:180px;">
+    <select name="tool" style="padding:8px 10px; border:1px solid #c1c7d0; border-radius:3px; font-size:14px; background:#fff;">
+      <option value="">All tools</option>
+      {% for t in ['chainsaw','hayabusa','thor-lite','plaso','ingest'] %}
+      <option value="{{ t }}" {% if tool == t %}selected{% endif %}>{{ thor_label if t == 'thor-lite' else t }}</option>
+      {% endfor %}
+    </select>
+    <label style="font-weight:400; display:inline-flex; gap:5px; align-items:center; margin:0;">
+      <input type="checkbox" name="show_epoch" value="1" {% if not ignore_epoch %}checked{% endif %}> Show epoch (1970) dates
+    </label>
+    <button class="btn" type="submit">Filter</button>
+    {% if q or host or user or start or end or tool %}<a class="btn secondary" href="/cases/{{ case.id }}/timeline?view={{ view }}&mode={{ mode }}{% if not ignore_epoch %}&show_epoch=1{% endif %}">Clear filters</a>{% endif %}
+  </form>
+</div>
+{% if host or user or start or end or tool %}
+<div class="card small muted" style="padding:8px 12px;">
+  Active filters:
+  {% if q %}<strong>q</strong>={{ q }}{% endif %}
+  {% if user %}<strong>user</strong>={{ user }}{% endif %}
+  {% if host %}<strong>host</strong>={{ host }}{% endif %}
+  {% if tool %}<strong>tool</strong>={{ tool }}{% endif %}
+  {% if start %}<strong>start</strong>={{ start }}{% endif %}
+  {% if end %}<strong>end</strong>={{ end }}{% endif %}
+</div>
+{% endif %}
+
+{% if mode == 'table' %}
+<div id="timeline-table"></div>
+{% else %}
+<div id="timeline-stream" class="tl-stream"></div>
+<div class="pager small" style="margin-top:10px; align-items:center;">
+  <span id="stream-status"></span>
+  <button class="btn secondary" id="stream-more" type="button" style="display:none;">Load more events</button>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script src="/static/tables.js?v=2"></script>
+{% if mode == 'table' %}
+<script src="/static/vendor/tabulator.min.js"></script>
+<script>
+(function () {
+  var caseId = {{ case.id|tojson }};
+  var view = {{ view|tojson }};
+  var baseParams = {
+    view: view,
+    q: {{ q|tojson }},
+    host: {{ host|tojson }},
+    user: {{ user|tojson }},
+    start: {{ start|tojson }},
+    end: {{ end|tojson }},
+    tool: {{ tool|tojson }},
+    session_set: {{ session_set|tojson }},
+    session_id: {{ session_id|tojson }},
+    ignore_epoch: {{ ignore_epoch|tojson }}
+  };
+  function fmtTime(cell) {
+    var d = cell.getRow().getData();
+    var v = cell.getValue() || d.timestamp_raw || "";
+    return '<span class="mono small" title="' + dfirEsc(d.timestamp_raw || "") + '">' + dfirEsc(v) + '</span>';
+  }
+  function fmtSource(cell) {
+    var d = cell.getRow().getData();
+    return '<span>' + dfirEsc(d.tool || "") + '</span><br><span class="muted small">' + dfirEsc(d.source || "") + '</span>';
+  }
+  function fmtMsg(cell) {
+    var v = cell.getValue() || "";
+    return '<span title="' + dfirEsc(v) + '">' + dfirEsc(dfirTruncate(v, 700)) + '</span>';
+  }
+  function flagsHtml(d) {
+    var flags = Array.isArray(d.flags) ? d.flags.slice() : [];
+    if (!flags.length && d.finding_title) {
+      flags = [{source: "finding", severity: d.finding_severity, title: d.finding_title, rationale: d.finding_rationale}];
+    }
+    return flags.map(function (f) {
+      var src = f.source === "session_agent" ? "Session agent" : "Finding";
+      var sid = f.session_id ? ' <span class="muted small">session #' + dfirEsc(f.session_id) + '</span>' : '';
+      return '<div class="tl-flag">' + dfirBadge(f.severity || "info") +
+        ' <span class="badge">' + src + '</span> <strong>' + dfirEsc(f.title || "") + '</strong>' + sid +
+        (f.rationale ? ' <span class="muted small">— ' + dfirEsc(dfirTruncate(f.rationale, 180)) + '</span>' : '') +
+        '</div>';
+    }).join("");
+  }
+  function fmtFinding(cell) {
+    return flagsHtml(cell.getRow().getData());
+  }
+  var cols = [
+    {title: "#", field: "id", width: 60, headerFilter: "input", headerFilterPlaceholder: "id"},
+    {title: "Time (UTC)", field: "timestamp", width: 158, formatter: fmtTime},
+    {title: "Source", field: "source", width: 120, formatter: fmtSource, headerFilter: "input", headerFilterPlaceholder: "source"},
+    {title: "Host", field: "host", width: 105, headerFilter: "input", headerFilterPlaceholder: "host"},
+    {title: "User", field: "user", width: 115, headerFilter: "input", headerFilterPlaceholder: "user"},
+    {title: "IP", field: "src_ip", width: 95, headerFilter: "input", headerFilterPlaceholder: "ip"},
+    {title: "Event", field: "event_id", width: 62, headerFilter: "input", headerFilterPlaceholder: "id"},
+    {title: "Level", field: "level", width: 68, headerFilter: "input", headerFilterPlaceholder: "level"},
+    {title: "Message", field: "message", minWidth: 200, widthGrow: 5, formatter: fmtMsg, headerFilter: "input", headerFilterPlaceholder: "message"},
+    {title: "Finding", field: "finding", minWidth: 140, widthGrow: 2, formatter: fmtFinding, headerSort: false}
+  ];
+  var placeholder = view === "ai"
+    ? 'No timeline events are AI-flagged yet. <a href="/cases/' + encodeURIComponent(caseId) + '/timeline?mode=table&view=detections">View detections →</a>'
+    : 'No timeline events match.';
+  var timelineTable = dfirTable("#timeline-table", "/api/cases/" + encodeURIComponent(caseId) + "/timeline", cols, {
+    params: baseParams,
+    paginationSize: 100,
+    placeholder: placeholder
+  });
+  dfirAutoHide(timelineTable, [
+    {field: "id", minWidth: 900},
+    {field: "level", minWidth: 1050},
+    {field: "event_id", minWidth: 1100},
+    {field: "src_ip", minWidth: 1150},
+    {field: "source", minWidth: 860}
+  ]);
+})();
+</script>
+{% else %}
+<script>
+(function () {
+  var caseId = {{ case.id|tojson }};
+  var view = {{ view|tojson }};
+  var baseParams = {
+    view: view,
+    q: {{ q|tojson }},
+    host: {{ host|tojson }},
+    user: {{ user|tojson }},
+    start: {{ start|tojson }},
+    end: {{ end|tojson }},
+    tool: {{ tool|tojson }},
+    session_set: {{ session_set|tojson }},
+    session_id: {{ session_id|tojson }},
+    ignore_epoch: {{ ignore_epoch|tojson }}
+  };
+  var feed = document.getElementById("timeline-stream");
+  var more = document.getElementById("stream-more");
+  var statusEl = document.getElementById("stream-status");
+  var state = { page: 1, lastPage: 1, total: 0, shown: 0, loading: false, lastDay: null };
+
+  function sanLevel(l) {
+    l = String(l || "").toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    return l || "info";
+  }
+  function timeOf(d) {
+    var t = d.timestamp || d.timestamp_raw || "";
+    var m = String(t).match(/(\d{2}:\d{2}:\d{2}(?:\.\d+)?)/);
+    return m ? m[1] : String(t).slice(-12);
+  }
+  function dayOf(d) {
+    return String(d.timestamp || d.timestamp_raw || "").slice(0, 10) || "(no timestamp)";
+  }
+  function streamFlagsHtml(d) {
+    var flags = Array.isArray(d.flags) ? d.flags.slice() : [];
+    if (!flags.length && d.finding_title) {
+      flags = [{source: "finding", severity: d.finding_severity, title: d.finding_title, rationale: d.finding_rationale}];
+    }
+    if (!flags.length) return "";
+    return '<div class="tl-finding">' + flags.map(function (f) {
+      var src = f.source === "session_agent" ? "Session agent" : "Finding";
+      var sid = f.session_id ? ' <span class="muted small">session #' + dfirEsc(f.session_id) + '</span>' : '';
+      return '<div class="tl-flag">' + dfirBadge(f.severity || "info") +
+        ' <span class="badge">' + src + '</span> <strong>' + dfirEsc(f.title || "") + '</strong>' + sid +
+        (f.rationale ? ' <span class="muted">— ' + dfirEsc(dfirTruncate(f.rationale, 180)) + '</span>' : '') +
+        '</div>';
+    }).join("") + '</div>';
+  }
+  function eventHtml(d) {
+    var levelRaw = d.level || "";
+    var lvl = sanLevel(levelRaw);
+    var tool = d.tool || "";
+    var src = d.source || "";
+    var meta = [];
+    if (d.host) meta.push(dfirEsc(d.host));
+    if (d.user) meta.push(dfirEsc(d.user));
+    if (d.src_ip) meta.push(dfirEsc(d.src_ip));
+    if (d.event_id) meta.push("event " + dfirEsc(d.event_id));
+    var findingHtml = streamFlagsHtml(d);
+    var hasFlag = (Array.isArray(d.flags) && d.flags.length) || d.finding_title;
+    var msg = String(d.message || "");
+    return '<div class="tl-event' + (hasFlag ? ' has-finding' : '') + '" data-eid="' + dfirEsc(d.id) + '">' +
+      '<div class="tl-time mono" title="' + dfirEsc(d.timestamp || d.timestamp_raw || "") + '">' + dfirEsc(timeOf(d)) + '</div>' +
+      '<div class="tl-rail"><span class="tl-dot lvl-' + lvl + '"></span></div>' +
+      '<div class="tl-card">' +
+        '<div class="tl-head">' +
+          '<span class="tl-tool mono">' + dfirEsc(tool || src || "event") + '</span>' +
+          (levelRaw ? '<span class="badge tl-lvl ' + lvl + '">' + dfirEsc(levelRaw) + '</span>' : '') +
+          (src && tool ? '<span class="tl-src muted">' + dfirEsc(src) + '</span>' : '') +
+          (meta.length ? '<span class="tl-meta">' + meta.join(" · ") + '</span>' : '') +
+        '</div>' +
+        findingHtml +
+        '<div class="tl-msg">' + dfirEsc(dfirTruncate(msg, 280)) + '</div>' +
+        '<button type="button" class="tl-toggle">Details ▾</button>' +
+        '<div class="tl-details" hidden>' +
+          '<div class="tl-fullmsg">' + dfirEsc(msg) + '</div>' +
+          '<pre class="tl-raw" hidden></pre>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  }
+  function fetchPage(reset) {
+    if (state.loading) return;
+    if (reset) {
+      state.page = 1;
+      state.lastDay = null;
+      state.shown = 0;
+      feed.innerHTML = "";
+    }
+    state.loading = true;
+    var qs = new URLSearchParams();
+    qs.set("page", state.page);
+    qs.set("size", 100);
+    Object.keys(baseParams).forEach(function (k) {
+      if (baseParams[k]) qs.set(k, baseParams[k]);
+    });
+    fetch("/api/cases/" + encodeURIComponent(caseId) + "/timeline?" + qs.toString(), { headers: { Accept: "application/json" } })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        state.loading = false;
+        var rows = data.data || [];
+        state.total = data.total || 0;
+        state.lastPage = data.last_page || 1;
+        state.shown = reset ? rows.length : state.shown + rows.length;
+        if (reset && !rows.length) {
+          var msg = view === "ai"
+            ? 'No timeline events are AI-flagged yet. <a href="/cases/' + encodeURIComponent(caseId) + '/timeline?mode=stream&view=detections">View detections →</a> · <a href="/cases/' + encodeURIComponent(caseId) + '/timeline?mode=stream&view=all">View all events →</a>'
+            : "No timeline events match.";
+          feed.innerHTML = '<div class="empty">' + msg + '</div>';
+        } else {
+          var html = "";
+          rows.forEach(function (d) {
+            var day = dayOf(d);
+            if (day !== state.lastDay) {
+              html += '<div class="tl-day"><span>' + dfirEsc(day) + '</span> <span class="muted small">UTC</span></div>';
+              state.lastDay = day;
+            }
+            html += eventHtml(d);
+          });
+          feed.insertAdjacentHTML("beforeend", html);
+        }
+        statusEl.textContent = "Showing " + state.shown + " of " + state.total + " events";
+        more.style.display = state.page < state.lastPage ? "" : "none";
+      })
+      .catch(function () {
+        state.loading = false;
+        statusEl.textContent = "Failed to load events";
+      });
+  }
+  more.addEventListener("click", function () {
+    if (!state.loading && state.page < state.lastPage) {
+      state.page += 1;
+      fetchPage(false);
+    }
+  });
+  feed.addEventListener("click", function (ev) {
+    var btn = ev.target.closest(".tl-toggle");
+    if (!btn) return;
+    var card = btn.closest(".tl-card");
+    var det = card.querySelector(".tl-details");
+    if (det.hasAttribute("hidden")) {
+      det.removeAttribute("hidden");
+      btn.textContent = "Details ▴";
+    } else {
+      det.setAttribute("hidden", "");
+      btn.textContent = "Details ▾";
+      return;
+    }
+    var eventEl = card.closest(".tl-event");
+    var eid = eventEl.getAttribute("data-eid");
+    var pre = det.querySelector(".tl-raw");
+    if (pre.getAttribute("data-loaded") === "1") return;
+    pre.removeAttribute("hidden");
+    pre.textContent = "Loading raw event…";
+    fetch("/api/cases/" + encodeURIComponent(caseId) + "/events/" + encodeURIComponent(eid), { headers: { Accept: "application/json" } })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        pre.setAttribute("data-loaded", "1");
+        var raw = d.raw || "";
+        try { raw = JSON.stringify(JSON.parse(raw), null, 2); } catch (e) {}
+        pre.textContent = raw || "(no raw data)";
+      })
+      .catch(function () { pre.textContent = "Failed to load raw event"; });
+  });
+  fetchPage(true);
+})();
+</script>
+{% endif %}
+{% endblock %}

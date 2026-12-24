@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Queue — Gooselock Holmes{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Queue</h1>
+    <div class="muted small">What tool is running now, which tool steps will run next in order, and a collapsible history of completed/failed jobs.</div>
+  </div>
+</div>
+{% include "_queue_region.html" %}
+{% endblock %}

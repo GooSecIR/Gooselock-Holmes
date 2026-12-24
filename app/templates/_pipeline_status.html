@@ -1,0 +1,76 @@
+<div id="pipeline-status-region"{% if busy %} hx-get="/cases/{{ case.id }}/fragments/pipeline" hx-trigger="every 5s" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>
+<div class="card pipeline-card">
+  <div class="pipeline-stages">
+    {% if latest_ingest %}
+    <a class="pipeline-stage" href="/jobs/{{ latest_ingest.id }}" title="Open ingest job #{{ latest_ingest.id }} details">
+      <span class="pipeline-stage-name">Ingest</span>
+      <span class="mono small">#{{ latest_ingest.id }}</span>
+      <span class="badge {{ latest_ingest.status }}">{{ latest_ingest.status }}</span>
+      <span class="small muted">{{ latest_ingest.elapsed or ("waiting" if latest_ingest.status == "queued" else "—") }}</span>
+    </a>
+    {% else %}
+    <span class="pipeline-stage pipeline-stage-empty"><span class="pipeline-stage-name">Ingest</span> <span class="muted small">not started</span></span>
+    {% endif %}
+    <span class="pipeline-sep" aria-hidden="true">→</span>
+    {% if latest_analysis %}
+    <a class="pipeline-stage" href="/jobs/{{ latest_analysis.id }}" title="Open analysis job #{{ latest_analysis.id }} details">
+      <span class="pipeline-stage-name">Analysis</span>
+      <span class="mono small">#{{ latest_analysis.id }}</span>
+      <span class="badge {{ latest_analysis.status }}">{{ latest_analysis.status }}</span>
+      <span class="small muted">{{ latest_analysis.elapsed or ("waiting" if latest_analysis.status == "queued" else "—") }}</span>
+    </a>
+    {% else %}
+    <span class="pipeline-stage pipeline-stage-empty"><span class="pipeline-stage-name">Analysis</span> <span class="muted small">not started</span></span>
+    {% endif %}
+    {% if extra_jobs %}
+    <details class="pipeline-more" data-preserve-open="pipeline-more">
+      <summary>+{{ extra_jobs|length }} older job{{ "s" if extra_jobs|length != 1 else "" }}</summary>
+      <div class="pipeline-older">
+        {% for j in extra_jobs %}
+        <a href="/jobs/{{ j.id }}" title="Open job #{{ j.id }} details">
+          <span class="mono">#{{ j.id }}</span> {{ j.type }}
+          <span class="badge {{ j.status }}">{{ j.status }}</span>
+          {% if j.elapsed %}<span class="muted">· {{ j.elapsed }}</span>{% endif %}
+        </a>
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
+    <span class="pipeline-hint muted small">click a job to see what is happening</span>
+  </div>
+  {% if busy and active_job %}
+  <div class="pipeline-active small">
+    <span class="badge {{ active_job.status }}">{{ active_job.status }}</span>
+    <a href="/jobs/{{ active_job.id }}"><strong>{{ active_job.type }} job #{{ active_job.id }}</strong></a>
+    {% if current_run %}
+      <span>Current tool: <strong class="mono">{{ current_run.tool }}</strong> <span class="muted">({{ current_run.origin }})</span></span>
+      {% if current_run.action_summary %}<span class="muted">{{ current_run.action_summary }}</span>{% endif %}
+      <span class="muted">started {{ current_run.started_at }}</span>
+      <a href="/runs/{{ current_run.id }}">View run →</a>
+      {% if current_progress %}
+      <div style="flex-basis:100%; margin-top:2px;">
+        <strong>{{ current_progress.label }}</strong>
+        {% if current_progress.detail %} — <span class="mono">{{ current_progress.detail }}</span>{% endif %}
+        {% if current_progress.elapsed %} <span class="muted">· elapsed {{ current_progress.elapsed }}</span>{% endif %}
+      </div>
+      {% endif %}
+    {% elif active_job.type == 'ingest' and active_job.status == 'running' %}
+      <span class="muted">Normalizing outputs / building sessions…</span>
+    {% elif active_job.type == 'analysis' and active_job.status == 'running' %}
+      <span class="muted">Agent working (LLM / between tool calls)…</span>
+    {% elif active_job.type == 'session_build' and active_job.status == 'running' %}
+      <span class="muted">Building LLM freeform sessions and flags…</span>
+    {% elif active_job.type == 'action_build' and active_job.status == 'running' %}
+      <span class="muted">Building the deterministic action timeline…</span>
+    {% elif active_job.type == 'action_narrate' and active_job.status == 'running' %}
+      <span class="muted">Polishing action wording with the optional LLM narrator…</span>
+    {% elif active_job.type == 'chat_turn' and active_job.status == 'running' %}
+      <span class="muted">Interactive chat agent working…</span>
+    {% else %}
+      <span class="muted">Queued / waiting for the worker…</span>
+    {% endif %}
+    <span class="muted" style="margin-left:auto;">updates automatically · <a href="/jobs/{{ active_job.id }}">open job detail →</a></span>
+  </div>
+  {% endif %}
+</div>
+</div>

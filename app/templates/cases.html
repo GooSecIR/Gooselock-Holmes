@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Cases — Gooselock Holmes{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Cases</h1>
+    <div class="muted small">All investigation cases, newest first. Use column filters to narrow the list.</div>
+  </div>
+  <div class="actions"><a class="btn" href="/cases/new">New Case</a></div>
+</div>
+<div id="cases-table"></div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/vendor/tabulator.min.js"></script>
+<script src="/static/tables.js?v=2"></script>
+<script>
+(function () {
+  function fmtId(cell) {
+    var id = cell.getValue();
+    return '<a class="mono" href="/cases/' + encodeURIComponent(id) + '">' + dfirEsc(id) + '</a>';
+  }
+  function fmtTitle(cell) {
+    var d = cell.getRow().getData();
+    return '<a href="/cases/' + encodeURIComponent(d.id) + '">' + dfirEsc(cell.getValue()) + '</a>';
+  }
+  function fmtStatus(cell) {
+    var v = cell.getValue() || "";
+    var d = cell.getRow().getData() || {};
+    var html = '<span class="badge ' + dfirEsc(v) + '">' + dfirEsc(v) + '</span>';
+    if (d.current_tool) {
+      html += '<div class="small muted">tool: ' + dfirEsc(d.current_tool) + (d.active_job ? ' (' + dfirEsc(d.active_job) + ')' : '') + '</div>';
+    } else if (d.active_job && (v === "ingesting" || v === "analyzing")) {
+      html += '<div class="small muted">' + dfirEsc(d.active_job) + ' active</div>';
+    }
+    return html;
+  }
+  var cols = [
+    {title: "ID", field: "id", width: 80, formatter: fmtId, headerFilter: "input", headerFilterPlaceholder: "id"},
+    {title: "Title", field: "title", minWidth: 220, widthGrow: 4, formatter: fmtTitle, headerFilter: "input", headerFilterPlaceholder: "search title"},
+    {title: "Status", field: "status", width: 120, formatter: fmtStatus, headerFilter: "input", headerFilterPlaceholder: "status"},
+    {title: "Dropzones", field: "dz_count", width: 105, hozAlign: "right", headerFilter: "input", headerFilterPlaceholder: "#"},
+    {title: "Findings", field: "finding_count", width: 105, hozAlign: "right", headerFilter: "input", headerFilterPlaceholder: "#"},
+    {title: "Created (UTC)", field: "created_at", width: 185}
+  ];
+  var casesTable = dfirTable("#cases-table", "/api/cases", cols, {
+    paginationSize: 50,
+    placeholder: "No cases yet. <a href='/cases/new'>Create the first case</a>"
+  });
+  dfirAutoHide(casesTable, [
+    {field: "created_at", minWidth: 900},
+    {field: "dz_count", minWidth: 760},
+    {field: "finding_count", minWidth: 760}
+  ]);
+})();
+</script>
+{% endblock %}

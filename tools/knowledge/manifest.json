@@ -1,0 +1,28 @@
+{
+  "name": "knowledge",
+  "description": "Offline threat-intelligence lookup (KEV/NVD/ATT&CK DB mounted read-only at /knowledge). The app container refreshes the DB; this tool only queries it. Datasets: kev, nvd, attack, search. Pass dataset and query.",
+  "image": "dfir-tool-knowledge:latest",
+  "args": [],
+  "params": {
+    "dataset": {
+      "type": "string",
+      "default": "search",
+      "description": "kev | nvd | attack | search"
+    },
+    "query": {
+      "type": "string",
+      "default": "",
+      "description": "CVE ID, vendor/product, ATT&CK ID/keyword, or search text"
+    },
+    "limit": {
+      "type": "integer",
+      "default": 20,
+      "description": "Max results (cap 100)"
+    }
+  },
+  "mount_evidence": false,
+  "memory": "512m",
+  "cpus": 0.5,
+  "timeout": 120,
+  "network": "none"
+}

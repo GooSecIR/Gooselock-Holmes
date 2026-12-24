@@ -1,0 +1,14 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+data
+*.duckdb
+*.db
+*.log
+secret.key
+*.lic
+tools/knowledge/data
+tools/thor-lite/thor-lite-linux_11.0.0.zip

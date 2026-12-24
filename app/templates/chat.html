@@ -1,0 +1,317 @@
+{% extends "base.html" %}
+{% block title %}Chat — Case {{ case.id }}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ case.id }}">{{ case.id }}</a></div>
+{% include "_case_page_header.html" %}
+{% set active_tab = 'chat' %}
+{% include "_case_tabs.html" %}
+
+<h2 style="margin-top:18px;">Chat</h2>
+<div class="chat-shell">
+  <aside class="chat-sidebar">
+    <div class="chat-sidebar-head">
+      <button class="btn" id="chat-new-btn" type="button">+ New chat</button>
+    </div>
+    <div id="chat-list" class="chat-list"><div class="muted small">Loading chats…</div></div>
+  </aside>
+  <section class="chat-main">
+    <div class="chat-head">
+      <h3 id="chat-title">Select or start a chat</h3>
+      <span class="muted small" id="chat-status"></span>
+    </div>
+    <div id="chat-messages" class="chat-messages"></div>
+    <form id="chat-form" class="chat-composer">
+      <textarea id="chat-input" rows="3" placeholder="Ask about the evidence, e.g. Are there signs of data exfil?"></textarea>
+      <button class="btn" id="chat-send" type="submit">Send</button>
+    </form>
+    <div class="small muted chat-hint">The agent can inspect artifacts, query the timeline/action layer, run tools, and record major findings under the case Overview → Chat findings.</div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/tables.js?v=2"></script>
+<script>
+(function () {
+  var caseId = {{ case.id|tojson }};
+  var listEl = document.getElementById("chat-list");
+  var titleEl = document.getElementById("chat-title");
+  var statusEl = document.getElementById("chat-status");
+  var messagesEl = document.getElementById("chat-messages");
+  var formEl = document.getElementById("chat-form");
+  var inputEl = document.getElementById("chat-input");
+  var sendBtn = document.getElementById("chat-send");
+  var newBtn = document.getElementById("chat-new-btn");
+  var state = { chats: [], currentId: null, current: null, timer: null, wasBusy: false, loadingThread: false, creating: false };
+
+  function esc(s) { return window.dfirEsc ? dfirEsc(s) : String(s == null ? "" : s); }
+  function trunc(s, n) { return window.dfirTruncate ? dfirTruncate(s, n) : String(s || "").slice(0, n); }
+  function fmtTime(ts) { return String(ts || "").replace("T", " ").slice(0, 16); }
+  function queryChatId() {
+    try { return new URLSearchParams(location.search).get("chat"); } catch (e) { return null; }
+  }
+  function setUrlChat(id) {
+    try {
+      var u = new URL(location.href);
+      u.searchParams.set("chat", id);
+      history.replaceState(null, "", u.toString());
+    } catch (e) {}
+  }
+
+  function renderChatList() {
+    if (!state.chats.length) {
+      listEl.innerHTML = '<div class="empty small">No chats yet.</div>';
+      return;
+    }
+    listEl.innerHTML = state.chats.map(function (c) {
+      var active = Number(c.id) === Number(state.currentId) ? " active" : "";
+      var snippet = c.last_message ? trunc(String(c.last_message).replace(/\s+/g, " "), 90) : "No messages yet";
+      return '<div class="chat-item' + active + '" data-chat-id="' + esc(c.id) + '">' +
+        '<button type="button" class="chat-del" data-del-id="' + esc(c.id) + '" title="Delete chat" aria-label="Delete chat">×</button>' +
+        '<div class="chat-item-title">' + esc(c.title || "New chat") + '</div>' +
+        '<div class="chat-item-snippet muted">' + esc(snippet) + '</div>' +
+        '<div class="chat-item-meta">' + esc(fmtTime(c.last_at || c.updated_at)) + (c.busy ? ' · working…' : '') + '</div>' +
+      '</div>';
+    }).join("");
+    Array.prototype.forEach.call(listEl.querySelectorAll(".chat-item"), function (el) {
+      el.addEventListener("click", function (ev) {
+        if (ev.target && ev.target.classList && ev.target.classList.contains("chat-del")) return;
+        var id = Number(el.getAttribute("data-chat-id"));
+        if (id && id !== state.currentId) { state.currentId = id; setUrlChat(id); loadThread(id); }
+      });
+    });
+    Array.prototype.forEach.call(listEl.querySelectorAll(".chat-del"), function (btn) {
+      btn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var id = Number(btn.getAttribute("data-del-id"));
+        if (!id) return;
+        if (!confirm("Delete this chat and its messages?")) return;
+        fetch("/api/cases/" + encodeURIComponent(caseId) + "/chats/" + encodeURIComponent(id), {method: "DELETE"})
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            if (d.error) { statusEl.textContent = d.error; return; }
+            if (Number(state.currentId) === id) state.currentId = null;
+            loadChats(true);
+          });
+      });
+    });
+  }
+
+  function traceHtml(extra, msgId) {
+    var trace = (extra && Array.isArray(extra.trace)) ? extra.trace : [];
+    if (!trace.length) return "";
+    var html = '<details class="chat-tools" data-preserve-open="chat-tools-msg-' + esc(msgId) + '"><summary>Tools used (' + trace.length + ')</summary>';
+    trace.forEach(function (t) {
+      var args = "";
+      try { args = JSON.stringify(t.args || {}); } catch (e) { args = String(t.args || ""); }
+      html += '<div class="chat-tool">' +
+        '<span class="badge ' + esc(t.status || "done") + '">' + esc(t.name || "tool") + '</span> ' +
+        (t.step ? '<span class="small muted">step ' + esc(t.step) + '</span> ' : '') +
+        '<span class="small muted">' + esc(t.summary || "") + '</span>' +
+        (args && args !== "{}" ? '<pre>' + esc(trunc(args, 700)) + '</pre>' : '') +
+        (t.result_preview ? '<pre class="chat-tool-result">' + esc(trunc(t.result_preview, 900)) + '</pre>' : '') +
+      '</div>';
+    });
+    html += '</details>';
+    return html;
+  }
+
+  function suggestionsHtml() {
+    var prompts = [
+      "Are there signs of data exfil?",
+      "Summarize the most suspicious activity.",
+      "What evidence supports the main findings?"
+    ];
+    return '<div class="chat-empty"><div class="muted">Ask Gooselock Holmes about this case.</div>' +
+      '<div class="chat-suggestions">' + prompts.map(function (p) {
+        return '<button type="button" class="btn secondary chat-suggestion">' + esc(p) + '</button>';
+      }).join("") + '</div></div>';
+  }
+
+  function liveTraceHtml(trace, chatId) {
+    if (!Array.isArray(trace) || !trace.length) return "";
+    var running = trace.filter(function (t) { return (t.status || "running") === "running"; }).length;
+    var label = "Live tool calls (" + trace.length + (running ? " · " + running + " running" : "") + ")";
+    var html = '<details class="chat-tools chat-live-tools" data-preserve-open="chat-live-tools-' + esc(chatId || "active") + '"><summary>' + esc(label) + '</summary>';
+    trace.forEach(function (t) {
+      var args = "";
+      try { args = JSON.stringify(t.args || {}); } catch (e) { args = String(t.args || ""); }
+      html += '<div class="chat-tool">' +
+        '<span class="badge ' + esc(t.status || "running") + '">' + esc(t.name || "tool") + '</span> ' +
+        '<span class="small muted">' + esc(t.status || "running") + (t.step ? " · step " + esc(t.step) : "") + '</span> ' +
+        '<span class="small muted">' + esc(t.summary || "") + '</span>' +
+        (args && args !== "{}" ? '<pre>' + esc(trunc(args, 700)) + '</pre>' : '') +
+        (t.result_preview ? '<pre class="chat-tool-result">' + esc(trunc(t.result_preview, 900)) + '</pre>' : '') +
+      '</div>';
+    });
+    html += '</details>';
+    return html;
+  }
+
+  function bindSuggestions() {
+    Array.prototype.forEach.call(messagesEl.querySelectorAll(".chat-suggestion"), function (b) {
+      if (b._bound) return;
+      b._bound = true;
+      b.addEventListener("click", function () {
+        inputEl.value = b.textContent || "";
+        inputEl.focus();
+        sendMessage();
+      });
+    });
+  }
+  function renderMessages(data) {
+    var msgs = data.messages || [];
+    var sig = JSON.stringify({
+      busy: !!data.busy,
+      msgs: msgs.map(function (m) {
+        var ex = m.extra || {};
+        return [m.id, m.role, m.content || "", (ex.trace || []).length, (m.content_html || "").length];
+      }),
+      trace: (data.live_trace || []).map(function (t) {
+        return [t.id, t.name, t.status, t.summary, t.result_preview || ""];
+      })
+    });
+    if (state.lastRenderSig === sig) return false;
+    state.lastRenderSig = sig;
+    var nearBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 80;
+    var prevScrollTop = messagesEl.scrollTop;
+    var forceBottom = !!state.forceBottom;
+    var openTools = window.dfirCaptureDetails ? window.dfirCaptureDetails(messagesEl) : [];
+    if (!msgs.length) {
+      messagesEl.innerHTML = suggestionsHtml();
+      bindSuggestions();
+      return true;
+    }
+    var html = msgs.map(function (m) {
+      var role = m.role || "assistant";
+      var extra = m.extra || {};
+      var meta = (role === "user" ? "You" : "Gooselock Holmes") + " · " + esc(fmtTime(m.created_at));
+      if (role === "assistant" && extra.steps) meta += " · " + esc(extra.steps) + " step(s)";
+      var bubble = role === "assistant"
+        ? '<div class="chat-bubble chat-md summary-md">' + (m.content_html || esc(m.content || "")) + '</div>'
+        : '<div class="chat-bubble">' + esc(m.content || "") + '</div>';
+      return '<div class="chat-msg ' + esc(role) + '" data-mid="' + esc(m.id) + '">' +
+        bubble +
+        '<div class="chat-msg-meta">' + meta + '</div>' +
+        (role === "assistant" ? traceHtml(extra, m.id) : '') +
+      '</div>';
+    }).join("");
+    if (data.busy) {
+      var live = liveTraceHtml(data.live_trace, state.currentId);
+      html += '<div class="chat-msg assistant chat-pending"><div class="chat-bubble">Gooselock Holmes is investigating…</div>' + live + '</div>';
+    }
+    messagesEl.innerHTML = html;
+    bindSuggestions();
+    if (window.dfirRestoreDetails) window.dfirRestoreDetails(messagesEl, openTools);
+    if (forceBottom || nearBottom) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    } else {
+      messagesEl.scrollTop = prevScrollTop;
+    }
+    state.forceBottom = false;
+    return true;
+  }
+
+  function pollThread(chatId) {
+    clearTimeout(state.timer);
+    fetch("/api/cases/" + encodeURIComponent(caseId) + "/chats/" + encodeURIComponent(chatId),
+          {headers: {Accept: "application/json"}})
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (Number(state.currentId) !== Number(chatId)) return;
+        if (data.error) { statusEl.textContent = data.error; return; }
+        state.current = data;
+        var chat = data.chat || {};
+        titleEl.textContent = chat.title || "New chat";
+        var liveCount = (data.live_trace || []).length;
+        statusEl.textContent = data.busy ? ("Agent working · job #" + data.job_id + (liveCount ? " · " + liveCount + " tool call(s)" : "")) : "Ready";
+        sendBtn.disabled = !!data.busy;
+        inputEl.disabled = false;
+        renderMessages(data);
+        if (data.busy) {
+          state.wasBusy = true;
+          state.timer = setTimeout(function () { pollThread(chatId); }, 1500);
+        } else {
+          if (state.wasBusy) { state.wasBusy = false; loadChats(false); }
+        }
+      })
+      .catch(function () { statusEl.textContent = "Failed to load chat"; });
+  }
+  function loadThread(chatId) {
+    state.currentId = chatId;
+    state.wasBusy = false;
+    state.lastRenderSig = null;
+    state.forceBottom = true;
+    clearTimeout(state.timer);
+    renderChatList();
+    pollThread(chatId);
+  }
+  function loadChats(selectFirst) {
+    return fetch("/api/cases/" + encodeURIComponent(caseId) + "/chats", {headers: {Accept: "application/json"}})
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        state.chats = data.chats || [];
+        if (!state.chats.length) {
+          renderChatList();
+          if (selectFirst && !state.creating) { createChat(true); }
+          return;
+        }
+        var wanted = state.currentId || Number(queryChatId() || 0) || null;
+        if (!wanted || !state.chats.some(function (c) { return Number(c.id) === Number(wanted); })) {
+          wanted = state.chats[0].id;
+        }
+        state.currentId = Number(wanted);
+        renderChatList();
+        if (selectFirst || !state.current || Number(state.current.chat && state.current.chat.id) !== Number(state.currentId)) {
+          setUrlChat(state.currentId);
+          loadThread(state.currentId);
+        }
+      });
+  }
+  function createChat(silent) {
+    if (state.creating) return;
+    state.creating = true;
+    fetch("/api/cases/" + encodeURIComponent(caseId) + "/chats", {
+      method: "POST", headers: {"Content-Type": "application/json", Accept: "application/json"},
+      body: JSON.stringify({title: "New chat"})
+    }).then(function (r) { return r.json(); })
+      .then(function (d) {
+        state.creating = false;
+        if (d.id) { state.currentId = Number(d.id); setUrlChat(state.currentId); }
+        loadChats(false).then(function () { if (state.currentId) loadThread(state.currentId); });
+      })
+      .catch(function () { state.creating = false; statusEl.textContent = "Failed to create chat"; });
+  }
+  function sendMessage() {
+    if (!state.currentId) return;
+    var content = String(inputEl.value || "").trim();
+    if (!content) return;
+    sendBtn.disabled = true;
+    fetch("/api/cases/" + encodeURIComponent(caseId) + "/chats/" + encodeURIComponent(state.currentId) + "/messages", {
+      method: "POST", headers: {"Content-Type": "application/json", Accept: "application/json"},
+      body: JSON.stringify({content: content})
+    }).then(function (r) { return r.json().then(function (d) { return {status: r.status, data: d}; }); })
+      .then(function (res) {
+        if (res.status >= 400) {
+          statusEl.textContent = (res.data && res.data.error) || "Failed to send";
+          sendBtn.disabled = false;
+          return;
+        }
+        inputEl.value = "";
+        state.wasBusy = true;
+        state.forceBottom = true;
+        loadChats(false);
+        pollThread(state.currentId);
+      })
+      .catch(function () { sendBtn.disabled = false; statusEl.textContent = "Failed to send"; });
+  }
+
+  newBtn.addEventListener("click", function () { createChat(false); });
+  formEl.addEventListener("submit", function (e) { e.preventDefault(); sendMessage(); });
+  inputEl.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  });
+  loadChats(true);
+})();
+</script>
+{% endblock %}

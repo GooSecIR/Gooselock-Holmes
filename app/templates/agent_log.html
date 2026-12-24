@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Agent log — Case {{ case.id }}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ case.id }}">{{ case.id }}</a></div>
+{% include "_case_page_header.html" %}
+{% set active_tab = 'agent' %}
+{% include "_case_tabs.html" %}
+<h2 style="margin-top:18px;">Agent log</h2>
+<div class="muted small" style="margin-bottom:14px;">Audit trail of the analysis conversation (most recent 200 messages, oldest first). Tool results are JSON-pretty-printed (like <code>| jq</code>).</div>
+
+{% for m in messages %}
+<div class="msg-item">
+  <div class="small">
+    <span class="badge">{{ m.role }}</span>
+    {% if m.extra.name %}<span class="mono">{{ m.extra.name }}</span>{% endif %}
+    {% if m.extra.step %}<span class="muted">step {{ m.extra.step }}</span>{% endif %}
+    <span class="muted">#{{ m.id }} · {{ m.created_at }}</span>
+    {% if m.extra.tool_calls %}<span class="muted">· {{ m.extra.tool_calls|length }} tool call(s)</span>{% endif %}
+  </div>
+  {% if m.extra.tool_calls %}
+  <details style="margin-top:6px;">
+    <summary class="small muted">Tool calls</summary>
+    <pre>{{ m.extra.tool_calls|pretty_json }}</pre>
+  </details>
+  {% endif %}
+  {% if m.content %}<pre>{{ m.content|pretty_json }}</pre>{% endif %}
+  {% if m.extra.args %}
+  <details style="margin-top:6px;">
+    <summary class="small muted">Arguments</summary>
+    <pre>{{ m.extra.args|pretty_json }}</pre>
+  </details>
+  {% endif %}
+</div>
+{% else %}
+<div class="empty">No agent messages yet.</div>
+{% endfor %}
+{% endblock %}

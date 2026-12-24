@@ -1,0 +1,39 @@
+<div id="overview-region"{% if busy %} hx-get="/cases/{{ case.id }}/fragments/overview" hx-trigger="dfirPipelineDone from:body" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>
+<h2>AI Summary</h2>
+<div class="card">
+  {% if case.summary %}
+    <div class="summary summary-md">{{ case.summary|markdown }}</div>
+  {% else %}
+    <div class="muted">No analysis summary yet. Click <strong>Analyze</strong> after ingestion completes.</div>
+  {% endif %}
+</div>
+
+<h2>Dropzones &amp; Statement</h2>
+{% for d in dropzones %}
+<div class="card">
+  <h3 style="margin-top:0;">{{ d.name }} <span class="badge {{ d.ingest_status }}">{{ d.ingest_status }}</span></h3>
+  <div class="prewrap">{{ d.statement or "(no statement)" }}</div>
+</div>
+{% endfor %}
+
+{% include "_case_context_region.html" %}
+
+<h2>Findings ({{ findings|length }})</h2>
+{% if findings %}
+  {% for f in findings %}
+  <div class="finding sev-{{ f.severity }}">
+    <h4><span class="badge {{ f.severity }}">{{ f.severity }}</span> {{ f.title }}</h4>
+    <p>{{ f.description }}</p>
+    {% if f.rationale %}<p class="small muted"><strong>Evidence:</strong> {{ f.rationale }}</p>{% endif %}
+    {% if f.events %}
+    <p class="small">Flagged timeline event IDs:
+      {% for eid in f.events %}<a class="mono" href="/cases/{{ case.id }}/timeline?view=ai">{{ eid }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+    </p>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<div class="empty">No findings recorded yet.</div>
+{% endif %}
+
+</div>

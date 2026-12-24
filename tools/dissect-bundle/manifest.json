@@ -1,0 +1,13 @@
+{
+  "name": "dissect-bundle",
+  "description": "Runs a curated Dissect target-query bundle over one selected evidence scope (image artifact or extracted KAPE/host directory) only. Run a curated Dissect target-query bundle over the whole dropzone (auto-detects the KAPE/host root). Outputs one JSONL artifact per function: osinfo, hostname, version, users, applications (installed programs), services, runkeys, startupinfo, shimcache, userassist, prefetch, recentdocs, powershell_history, browser history/downloads, amcache programs/application files, webserver logs. Use this for host/user/app/persistence/logon context.",
+  "image": "dfir-tool-dissect:latest",
+  "args": [
+    "/tool/bundle.sh",
+    "{input}"
+  ],
+  "params": {},
+  "memory": "3g",
+  "cpus": 2,
+  "timeout": 1800
+}

@@ -1,0 +1,110 @@
+<div id="queue-region"{% if has_work %} hx-get="/queue/fragments" hx-trigger="every 5s" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>
+<h2>Running now</h2>
+{% if running_jobs %}
+  {% for j in running_jobs %}
+  <div class="card">
+    <div class="actions" style="margin-bottom:6px;">
+      <span class="badge {{ j.status }}">{{ j.status }}</span>
+      <span class="badge">{{ j.type }}</span>
+      <strong><a href="/cases/{{ j.case_id }}">{{ j.case_id }} — {{ j.case_title }}</a></strong>
+      <span class="muted small">job <a href="/jobs/{{ j.id }}">#{{ j.id }}</a> · started {{ j.started_at }} · elapsed {{ j.elapsed }}</span>
+    </div>
+    {% if j.current_run %}
+      <div>
+        Current tool: <strong class="mono">{{ j.current_run.tool }}</strong>
+        <span class="muted">({{ j.current_run.origin }})</span>
+        · run <a href="/runs/{{ j.current_run.id }}">#{{ j.current_run.id }}</a>
+        · started {{ j.current_run.started_at }} · elapsed {{ j.current_run_elapsed }}
+      </div>
+      {% if j.current_run.action_summary %}<div class="small muted">{{ j.current_run.action_summary }}</div>{% endif %}
+      {% if j.current_run_progress %}
+      <div class="small">
+        <strong>{{ j.current_run_progress.label }}</strong>
+        {% if j.current_run_progress.detail %} — <span class="mono">{{ j.current_run_progress.detail }}</span>{% endif %}
+        {% if j.current_run_progress.elapsed %} <span class="muted">· elapsed {{ j.current_run_progress.elapsed }}</span>{% endif %}
+      </div>
+      {% endif %}
+    {% elif j.type == 'ingest' %}
+      <div class="small muted">Normalizing outputs / finalizing ingestion…</div>
+    {% else %}
+      <div class="small muted">Agent working (LLM / between tool calls)…</div>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<div class="empty">Nothing is running right now.</div>
+{% endif %}
+
+<h2>Upcoming tools ({{ tool_queue|length }})</h2>
+{% if tool_queue %}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Position</th><th>Case</th><th>Job</th><th>Tool</th><th>Step</th><th>Why / condition</th><th>Queue</th></tr></thead>
+    <tbody>
+      {% for s in tool_queue %}
+      <tr>
+        <td class="mono">#{{ loop.index }}</td>
+        <td><a class="mono" href="/cases/{{ s.case_id }}">{{ s.case_id }}</a><div class="small muted">{{ s.case_title or "" }}</div></td>
+        <td class="mono small"><a href="/jobs/{{ s.job_id }}">#{{ s.job_id }}</a> <span class="badge">{{ s.job_type }}</span></td>
+        <td><strong class="mono">{{ s.tool }}</strong></td>
+        <td class="small">{{ s.label }}</td>
+        <td class="small muted">{{ s.note }}</td>
+        <td class="small muted">{{ s.source }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty">No upcoming tool steps queued.</div>
+{% endif %}
+
+<h2>Queued next jobs ({{ queued_jobs|length }})</h2>
+{% if queued_jobs %}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Position</th><th>Case</th><th>Title</th><th>Job</th><th>Type</th><th>Queued (UTC)</th></tr></thead>
+    <tbody>
+      {% for j in queued_jobs %}
+      <tr>
+        <td class="mono">#{{ loop.index }}</td>
+        <td><a class="mono" href="/cases/{{ j.case_id }}">{{ j.case_id }}</a></td>
+        <td>{{ j.case_title or "—" }}</td>
+        <td class="mono"><a href="/jobs/{{ j.id }}">#{{ j.id }}</a></td>
+        <td><span class="badge {{ j.status }}">{{ j.status }}</span> <span class="badge">{{ j.type }}</span></td>
+        <td class="small muted">{{ j.created_at }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty">Queue is empty.</div>
+{% endif %}
+
+{% if history_jobs %}
+<details class="queue-history" data-preserve-open="queue-history" style="margin-top:24px;">
+  <summary style="cursor:pointer;"><strong>Job history (last {{ history_jobs|length }})</strong> <span class="muted small">— click to expand</span></summary>
+  <div class="table-wrap" style="margin-top:10px;">
+    <table>
+      <thead><tr><th>Job</th><th>Case</th><th>Title</th><th>Type</th><th>Status</th><th>Started (UTC)</th><th>Ended (UTC)</th><th>Duration</th><th>Error</th></tr></thead>
+      <tbody>
+        {% for j in history_jobs %}
+        <tr>
+          <td class="mono"><a href="/jobs/{{ j.id }}">#{{ j.id }}</a></td>
+          <td><a class="mono" href="/cases/{{ j.case_id }}">{{ j.case_id }}</a></td>
+          <td class="small">{{ j.case_title or "—" }}</td>
+          <td><span class="badge">{{ j.type }}</span></td>
+          <td><span class="badge {{ j.status }}">{{ j.status }}</span></td>
+          <td class="small muted">{{ j.started_at or "—" }}</td>
+          <td class="small muted">{{ j.ended_at or "—" }}</td>
+          <td class="small">{{ j.elapsed or "—" }}</td>
+          <td class="small">{{ (j.error or "")[:120] }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% endif %}
+</div>

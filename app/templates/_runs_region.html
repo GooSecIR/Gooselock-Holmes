@@ -1,0 +1,74 @@
+<div id="runs-region"{% if busy %} hx-get="/cases/{{ case.id }}/fragments/runs" hx-trigger="every 5s" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>
+<div class="runs-columns">
+  <section class="runs-col runs-col-runs">
+<h2>Runs ({{ runs|length }})</h2>
+<div class="runs-list">
+{% for r in runs %}
+  <details class="run-item" data-run-id="{{ r.id }}">
+    <summary>
+      <span class="mono">#{{ r.id }}</span>
+      <span class="badge {{ r.status }}">{{ r.status }}</span>
+      <span class="mono small">{{ r.tool }}</span>
+      <span class="small muted">{{ r.origin }} · {{ "%.1fs"|format(r.duration_s) if r.duration_s is not none else "—" }}</span>
+      <span class="run-action">{{ r.action_summary or (r.tool ~ " run") }}</span>
+      {% if r.result_summary %}<span class="run-result">→ {{ r.result_summary }}</span>{% endif %}
+    </summary>
+    <div class="run-body">
+      <dl class="kv">
+        <dt>Started / ended</dt><dd class="small">{{ r.started_at }} → {{ r.ended_at or "…" }}</dd>
+        <dt>Exit code</dt><dd class="mono small">{{ r.exit_code if r.exit_code is not none else "—" }}</dd>
+        <dt>Error</dt><dd class="small">{{ r.error or "—" }}</dd>
+        <dt>Parameters</dt><dd><pre class="inline-pre">{{ r.params_json }}</pre></dd>
+      </dl>
+      <div class="small"><a href="/runs/{{ r.id }}">Open full run →</a></div>
+    </div>
+  </details>
+{% else %}
+<div class="empty">No runs yet.</div>
+{% endfor %}
+</div>
+  </section>
+
+  <section class="runs-col runs-col-agent">
+<h2>Agent tool calls ({{ agent_calls|length }} calls · {{ agent_steps }} LLM steps)</h2>
+<div class="muted small" style="margin-bottom:10px;">
+  Every tool call requested by the LLM analyst, including in-process calls (SQL queries, evidence/artifact reads, findings) that do not create container runs.
+  Container tool executions (<code>run_tool</code>) also appear in the Runs list above with their output artifacts.
+</div>
+{% if agent_tool_summary %}
+<div class="small" style="margin-bottom:10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+  {% for s in agent_tool_summary %}
+  <span class="badge">{{ s.tool }} ×{{ s.count }}{% if s.error %} · {{ s.error }} failed{% endif %}</span>
+  {% endfor %}
+</div>
+{% endif %}
+{% if agent_calls %}
+<div class="runs-list">
+{% for c in agent_calls %}
+  <details class="run-item agent-call-item" data-call-id="{{ c.call_id }}">
+    <summary>
+      <span class="mono">step {{ c.step }}</span>
+      <span class="badge {{ c.status }}">{{ c.status }}</span>
+      <span class="mono small">{{ c.tool_label }}</span>
+      <span class="small muted">{{ c.created_at }}</span>
+      <span class="run-action">{{ c.action }}</span>
+      {% if c.result_summary %}<span class="run-result">→ {{ c.result_summary }}</span>{% endif %}
+    </summary>
+    <div class="run-body">
+      <dl class="kv">
+        <dt>Step</dt><dd class="mono">{{ c.step }}</dd>
+        <dt>Call ID</dt><dd class="mono small">{{ c.call_id }}</dd>
+        <dt>Arguments</dt><dd><pre class="inline-pre">{{ c.args_pretty }}</pre></dd>
+        {% if c.result_detail %}<dt>Result</dt><dd><pre class="inline-pre">{{ c.result_detail }}</pre></dd>{% endif %}
+        {% if c.run_id %}<dt>Container run</dt><dd><a href="/runs/{{ c.run_id }}">Open run #{{ c.run_id }} →</a></dd>{% endif %}
+      </dl>
+    </div>
+  </details>
+{% endfor %}
+</div>
+{% else %}
+<div class="empty">No agent tool calls recorded yet.</div>
+{% endif %}
+  </section>
+</div>
+</div>

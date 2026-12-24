@@ -1,0 +1,27 @@
+{
+  "name": "hayabusa",
+  "description": "Scans only the selected evidence scope (or directory of EVTX), recursively finding .evtx files; never the whole multi-evidence dropzone. Scan EVTX event logs with Hayabusa sigma rules and produce a JSONL DFIR timeline. Recursively scans all .evtx under the dropzone (/dz). Writes /output/hayabusa.jsonl (auto-normalized into the timeline).",
+  "image": "dfir-tool-hayabusa:latest",
+  "args": [
+    "hayabusa",
+    "dfir-timeline",
+    "-d",
+    "{input}",
+    "-o",
+    "/output/hayabusa.jsonl",
+    "-t",
+    "jsonl",
+    "-w",
+    "-q",
+    "-N",
+    "-U",
+    "-r",
+    "/opt/hayabusa/rules",
+    "-c",
+    "/opt/hayabusa/rules/config"
+  ],
+  "params": {},
+  "memory": "3g",
+  "cpus": 2,
+  "timeout": 900
+}

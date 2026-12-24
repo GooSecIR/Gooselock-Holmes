@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}Run #{{ run.id }} — Gooselock Holmes{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ run.case_id }}">{{ run.case_id }}</a></div>
+{% include "_case_page_header.html" %}
+{% set active_tab = 'runs' %}
+{% include "_case_tabs.html" %}
+<h2 style="margin-top:18px;">Run #{{ run.id }} — {{ run.tool }}</h2>
+<div class="muted small" style="margin-bottom:14px;">
+  <span class="badge {{ run.status }}">{{ run.status }}</span>
+  &nbsp;{{ run.origin }} origin · {{ run.started_at }} → {{ run.ended_at or "…" }}
+</div>
+
+<div class="card">
+  <dl class="kv">
+    <dt>Case / dropzone</dt><dd>{{ run.case_id }} / {{ dz.name if dz else "?" }}</dd>
+    {% if run_progress %}
+    <dt>Live progress</dt><dd><strong>{{ run_progress.label }}</strong>{% if run_progress.detail %} — <span class="mono small">{{ run_progress.detail }}</span>{% endif %}{% if run_progress.elapsed %} <span class="muted">· elapsed {{ run_progress.elapsed }}</span>{% endif %}</dd>
+    {% endif %}
+    <dt>Action</dt><dd>{{ run.action_summary or "—" }}</dd>
+    <dt>Result</dt><dd>{{ run.result_summary or "—" }}</dd>
+    <dt>Exit code</dt><dd class="mono">{{ run.exit_code if run.exit_code is not none else "—" }}</dd>
+    <dt>Duration</dt><dd>{{ "%.2fs"|format(run.duration_s) if run.duration_s is not none else "—" }}</dd>
+    <dt>Error</dt><dd>{{ run.error or "—" }}</dd>
+    <dt>Input artifacts</dt><dd>{% for a in inputs %}<span class="mono">{{ a.id }}</span> {{ a.path }} ({{ a.kind }}){% if not loop.last %}<br>{% endif %}{% else %}—{% endfor %}</dd>
+  </dl>
+</div>
+
+<h2>Parameters</h2>
+<pre>{{ params }}</pre>
+
+<h2>Output artifacts ({{ outputs|length }})</h2>
+<div class="table-wrap" style="margin-bottom:16px;">
+  <table>
+    <thead><tr><th>ID</th><th>Kind</th><th>Path</th><th>Size</th><th>SHA-256</th></tr></thead>
+    <tbody>
+      {% for a in outputs %}
+      <tr>
+        <td class="mono">{{ a.id }}</td>
+        <td><span class="badge">{{ a.kind }}</span></td>
+        <td class="mono small">{{ a.path }}</td>
+        <td class="small">{{ human_size(a.size) }}</td>
+        <td class="mono small" title="{{ a.sha256 }}">{{ short_hash(a.sha256) }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">No output files.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<h2>Output log (tail)</h2>
+<pre>{{ log_text or "(empty log)" }}</pre>
+{% endblock %}

@@ -1,0 +1,10 @@
+{
+  "name": "capa",
+  "description": "Identify capabilities in an executable (PE/ELF) using Mandiant capa with the public rule set. Prints JSON to stdout and saves to /output/output.txt.",
+  "image": "dfir-tool-capa:latest",
+  "args": ["/tool/wrap.sh", "capa", "-j", "-r", "/opt/capa-rules", "{input}"],
+  "params": {},
+  "memory": "3g",
+  "cpus": 2,
+  "timeout": 900
+}

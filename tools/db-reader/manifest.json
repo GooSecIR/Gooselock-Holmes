@@ -1,0 +1,13 @@
+{
+  "name": "db-reader",
+  "description": "Inspect SQLite databases (.sqlite/.sqlite3/.db) read-only: list tables with schema and row counts, or run a single read-only SELECT query. Output JSON printed and saved to /output/result.json.",
+  "image": "dfir-tool-db-reader:latest",
+  "args": [],
+  "params": {
+    "sql": {"type": "string", "description": "Optional single read-only SELECT/WITH/PRAGMA query. Omit to list tables and schemas."},
+    "limit": {"type": "integer", "default": 100, "description": "Max rows returned"}
+  },
+  "memory": "1g",
+  "cpus": 1,
+  "timeout": 300
+}

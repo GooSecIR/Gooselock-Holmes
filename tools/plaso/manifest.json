@@ -1,0 +1,14 @@
+{
+  "name": "plaso",
+  "description": "Creates a Plaso supertimeline for one selected evidence scope: directory/extracted tree or image artifact. Scoped; never scans the whole multi-evidence dropzone. Create a super timeline with Plaso (log2timeline + psort) over the dropzone evidence (/dz) or a single input artifact. Writes normalized events to /output/plaso.jsonl and inserts them into the timeline. Heavy tool; no timeout (it may take a long time and that is expected).",
+  "image": "dfir-tool-plaso:latest",
+  "args": [
+    "{input}"
+  ],
+  "params": {},
+  "memory": "3g",
+  "cpus": 2,
+  "cpu_shares": 256,
+  "blkio_weight": 100,
+  "timeout": 0
+}

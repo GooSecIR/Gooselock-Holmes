@@ -1,0 +1,25 @@
+{
+  "name": "chainsaw",
+  "description": "Scans only the selected evidence scope (or one EVTX artifact), recursively finding .evtx files; never the whole multi-evidence dropzone. Hunt EVTX event logs with Chainsaw/Sigma rules. With no input artifacts it recursively scans all .evtx files in the dropzone (/dz); or pass a single evtx artifact. Writes JSONL detections to /output/chainsaw.jsonl (auto-normalized into the timeline).",
+  "image": "dfir-tool-chainsaw:latest",
+  "args": [
+    "chainsaw",
+    "hunt",
+    "{input}",
+    "-s",
+    "/opt/chainsaw/sigma",
+    "--mapping",
+    "/opt/chainsaw/mappings/sigma-event-logs-all.yml",
+    "--extension",
+    "evtx",
+    "--jsonl",
+    "-o",
+    "/output/chainsaw.jsonl",
+    "--skip-errors",
+    "-q"
+  ],
+  "params": {},
+  "memory": "3g",
+  "cpus": 2,
+  "timeout": 900
+}

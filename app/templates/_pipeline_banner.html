@@ -1,0 +1,36 @@
+<div id="pipeline-banner" data-busy="{{ '1' if busy else '0' }}"{% if busy %} hx-get="/cases/{{ case.id }}/fragments/banner" hx-trigger="every 5s" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>
+{% if busy %}
+<div class="card small" style="padding:9px 12px; margin-bottom:12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+  {% if active_job %}
+    <span class="badge {{ active_job.status }}">{{ active_job.status }}</span>
+    <span><strong>{{ active_job.type }}</strong> job #{{ active_job.id }}</span>
+  {% endif %}
+  {% if current_run %}
+    <span>Current tool: <strong class="mono">{{ current_run.tool }}</strong> <span class="muted">({{ current_run.origin }})</span></span>
+    {% if current_run.action_summary %}<span class="muted">{{ current_run.action_summary }}</span>{% endif %}
+    <span class="muted">started {{ current_run.started_at }}</span>
+    <a href="/runs/{{ current_run.id }}">View run →</a>
+    {% if current_progress %}
+    <div style="flex-basis:100%; margin-top:2px;" class="small">
+      <strong>{{ current_progress.label }}</strong>
+      {% if current_progress.detail %} — <span class="mono">{{ current_progress.detail }}</span>{% endif %}
+      {% if current_progress.elapsed %} <span class="muted">· elapsed {{ current_progress.elapsed }}</span>{% endif %}
+    </div>
+    {% endif %}
+  {% elif active_job and active_job.type == 'ingest' and active_job.status == 'running' %}
+    <span class="muted">Normalizing outputs / building sessions…</span>
+  {% elif active_job and active_job.type == 'analysis' and active_job.status == 'running' %}
+    <span class="muted">Agent working (LLM / between tool calls)…</span>
+  {% elif active_job and active_job.type == 'action_build' and active_job.status == 'running' %}
+    <span class="muted">Building the deterministic action timeline…</span>
+  {% elif active_job and active_job.type == 'action_narrate' and active_job.status == 'running' %}
+    <span class="muted">Polishing action wording with the optional LLM narrator…</span>
+  {% elif active_job and active_job.type == 'chat_turn' and active_job.status == 'running' %}
+    <span class="muted">Interactive chat agent working…</span>
+  {% else %}
+    <span class="muted">Pipeline queued/waiting…</span>
+  {% endif %}
+  <span class="muted" style="margin-left:auto;">updates automatically</span>
+</div>
+{% endif %}
+</div>

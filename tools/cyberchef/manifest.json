@@ -1,0 +1,14 @@
+{
+  "name": "cyberchef",
+  "description": "Run a CyberChef recipe (headless official Node API) over text / an input artifact. Params: recipe = CyberChef save-recipe JSON string (array of {op, args} with DOUBLE quotes and lowercase true/false, e.g. [{\"op\":\"From Base64\",\"args\":[\"A-Za-z0-9+/=\",true,false]}]) or a single operation name; Python-style recipes are tolerated but JSON is preferred; input_text optional direct text (overrides artifact); max_bytes optional input cap (default 5 MiB, max 20 MiB). Full output is saved to /output/output.txt; stdout shows a JSON summary with a preview. Use for decoding/decrypting/parsing: base64, hex, URL, gzip/zlib, XOR, strings, regex extracts, parsing, etc.",
+  "image": "dfir-tool-cyberchef:latest",
+  "args": [],
+  "params": {
+    "recipe": {"type": "string", "required": true, "description": "CyberChef recipe as JSON array of {op,args} objects (save-recipe Clean JSON format), or a single operation name like 'From Base64'"},
+    "input_text": {"type": "string", "default": "", "description": "Optional direct text input; if empty, first input artifact is read as text"},
+    "max_bytes": {"type": "integer", "default": 5242880, "description": "Max bytes read from input artifact (default 5 MiB, cap 20 MiB)"}
+  },
+  "memory": "1g",
+  "cpus": 1,
+  "timeout": 120
+}

@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Job #{{ job.id }} — Case {{ case.id }}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ case.id }}">{{ case.id }}</a> / Job #{{ job.id }}</div>
+{% include "_case_page_header.html" %}
+{% set active_tab = '' %}
+{% include "_case_tabs.html" %}
+{% include "_job_detail_region.html" %}
+{% endblock %}

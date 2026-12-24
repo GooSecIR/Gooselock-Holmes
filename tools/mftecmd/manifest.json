@@ -1,0 +1,10 @@
+{
+  "name": "mftecmd",
+  "description": "$MFT parser (Eric Zimmerman MFTECmd). Pass the $MFT artifact. Writes CSV to /output/mfte.csv with file system metadata/timestamps.",
+  "image": "dfir-tool-eztools:latest",
+  "args": ["dotnet", "/opt/eztools/MFTECmd/MFTECmd.dll", "-f", "{input}", "--csv", "/output", "--csvf", "mfte.csv"],
+  "params": {},
+  "memory": "2g",
+  "cpus": 1,
+  "timeout": 900
+}

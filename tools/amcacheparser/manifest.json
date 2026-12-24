@@ -1,0 +1,10 @@
+{
+  "name": "amcacheparser",
+  "description": "Parse Amcache.hve (and optionally InventoryApplication*.db in same folder) with Eric Zimmerman AmcacheParser. Writes CSV output under /output.",
+  "image": "dfir-tool-eztools:latest",
+  "args": ["dotnet", "/opt/eztools/AmcacheParser/AmcacheParser.dll", "-f", "{input}", "-i", "--csv", "/output"],
+  "params": {},
+  "memory": "2g",
+  "cpus": 1,
+  "timeout": 600
+}

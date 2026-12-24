@@ -1,0 +1,174 @@
+<div id="job-detail-region"{% if job.status in ('queued', 'running') %} hx-get="/jobs/{{ job.id }}/fragment" hx-trigger="every 5s" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>
+<div class="page-head" style="margin-bottom:12px;">
+  <div>
+    <h2 style="margin:0;">Job #{{ job.id }} — {{ job.type }}</h2>
+    <div class="muted small" style="margin-top:4px;">
+      <span class="badge {{ job.status }}">{{ job.status }}</span>
+      &nbsp;Case <a href="/cases/{{ job.case_id }}">{{ job.case_id }} — {{ case.title }}</a>
+      {% if job.status in ('queued', 'running') %}&nbsp;· updates automatically{% endif %}
+    </div>
+  </div>
+  <div class="actions">
+    <a class="btn secondary" href="/cases/{{ job.case_id }}">Back to case</a>
+    {% if job.type == 'analysis' %}<a class="btn secondary" href="/cases/{{ job.case_id }}/agent-log">Agent log</a>{% endif %}
+    {% if job.type == 'session_build' %}<a class="btn secondary" href="/cases/{{ job.case_id }}?tab=sessions">Sessions</a>{% endif %}
+    {% if job.type in ('action_build', 'action_narrate') %}<a class="btn secondary" href="/cases/{{ job.case_id }}/actions">Action Timeline</a>{% endif %}
+    {% if job.type == 'chat_turn' %}<a class="btn secondary" href="/cases/{{ job.case_id }}/chat">Chat</a>{% endif %}
+    <a class="btn secondary" href="/cases/{{ job.case_id }}/process">Process</a>
+    <a class="btn secondary" href="/queue">Queue</a>
+  </div>
+</div>
+
+{% if job.error %}
+<div class="card" style="border-left:4px solid #bf2600;"><strong>Error:</strong> <span class="mono small">{{ job.error }}</span></div>
+{% endif %}
+
+<div class="card">
+  <dl class="kv">
+    <dt>Case</dt><dd><a href="/cases/{{ job.case_id }}">{{ job.case_id }} — {{ case.title }}</a></dd>
+    <dt>Type</dt><dd><span class="badge">{{ job.type }}</span></dd>
+    <dt>Status</dt><dd><span class="badge {{ job.status }}">{{ job.status }}</span></dd>
+    <dt>Queued</dt><dd class="small">{{ job.created_at or "—" }}</dd>
+    <dt>Started / ended</dt><dd class="small">{{ job.started_at or "—" }} → {{ job.ended_at or "…" }}</dd>
+    <dt>Duration</dt><dd>{{ job.elapsed or "—" }}</dd>
+    {% if job_queue_position %}
+    <dt>Queue position</dt><dd>#{{ job_queue_position.position }} overall ({{ job_queue_position.running }} running, {{ job_queue_position.queued_before }} queued ahead)</dd>
+    {% endif %}
+    <dt>Findings (case)</dt><dd>{{ job_findings_count }}</dd>
+  </dl>
+</div>
+
+{% if job.type == 'ingest' and planned_steps %}
+<h2>Remaining planned steps</h2>
+<div class="card">
+  <table>
+    <thead><tr><th>Tool</th><th>Step</th><th>Why / condition</th></tr></thead>
+    <tbody>
+    {% for s in planned_steps %}
+      <tr>
+        <td><strong class="mono">{{ s.tool }}</strong></td>
+        <td class="small">{{ s.label }}</td>
+        <td class="small muted">{{ s.note }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<h2>{% if job.status in ('queued', 'running') %}What’s happening now{% else %}What this job did{% endif %}</h2>
+<div class="card">
+  {% if job.status == 'queued' %}
+    <div>Waiting for the worker.{% if job_queue_position %} Position <strong>#{{ job_queue_position.position }}</strong> ({{ job_queue_position.running }} running, {{ job_queue_position.queued_before }} queued ahead).{% endif %}</div>
+    <div class="small muted" style="margin-top:5px;">
+      {% if job.type == 'ingest' %}Ingest will extract archives and run the planned tool steps above when it starts.
+      {% elif job.type == 'session_build' %}The freeform session-builder agent will inspect the timeline, create sessions, add events, and flag relevant events when it starts.
+      {% elif job.type == 'action_build' %}The action builder will extract high-signal actions from normalized events and rebuild action sessions.
+      {% elif job.type == 'action_narrate' %}The optional LLM narrator will reword the deterministic actions without changing their facts or evidence links.
+      {% elif job.type == 'chat_turn' %}The interactive chat agent will answer the user message using the case evidence and tools.
+      {% else %}Analysis will review the pre-executed results and choose follow-up tools dynamically.{% endif %}
+    </div>
+  {% elif job.status == 'running' %}
+    {% if job_current_run %}
+      <div>
+        Current tool: <strong class="mono">{{ job_current_run.tool }}</strong>
+        <span class="muted">({{ job_current_run.origin }})</span>
+        · run <a href="/runs/{{ job_current_run.id }}">#{{ job_current_run.id }}</a>
+        · started {{ job_current_run.started_at }}
+      </div>
+      {% if job_current_run.action_summary %}<div class="small muted">{{ job_current_run.action_summary }}</div>{% endif %}
+      {% if job_progress %}
+      <div class="small" style="margin-top:4px;">
+        <strong>{{ job_progress.label }}</strong>
+        {% if job_progress.detail %} — <span class="mono">{{ job_progress.detail }}</span>{% endif %}
+        {% if job_progress.elapsed %} <span class="muted">· elapsed {{ job_progress.elapsed }}</span>{% endif %}
+      </div>
+      {% endif %}
+      <div class="small" style="margin-top:6px;"><a href="/runs/{{ job_current_run.id }}">Open current run →</a></div>
+    {% elif job.type == 'ingest' %}
+      <div class="muted">Normalizing outputs / building sessions…</div>
+    {% elif job.type == 'session_build' %}
+      <div class="muted">LLM freeform session-builder agent working (creating sessions and flags)…</div>
+    {% elif job.type == 'action_build' %}
+      <div class="muted">Action builder working (extracting actions, linking evidence, building sessions)…</div>
+    {% elif job.type == 'action_narrate' %}
+      <div class="muted">LLM narrator working (rewording structured actions; deterministic IDs preserved)…</div>
+    {% elif job.type == 'chat_turn' %}
+      <div class="muted">Interactive chat agent working (querying evidence / running tools / answering)…</div>
+    {% else %}
+      <div class="muted">Agent working (LLM / between tool calls)…</div>
+    {% endif %}
+    {% if job.type != 'ingest' and job_agent_calls %}
+      <div class="small" style="margin-top:6px;">{{ job_agent_calls|length }} agent tool call(s) so far across {{ job_agent_steps }} LLM step(s); details below (updates every 5s).</div>
+    {% endif %}
+  {% else %}
+    <div class="small muted">
+      Job finished with status <span class="badge {{ job.status }}">{{ job.status }}</span>.
+      {% if job.type == 'ingest' %}Tools executed for this ingest job are listed below.
+      {% elif job.type == 'session_build' %}LLM session-builder activity for this job is listed below.{% elif job.type == 'action_build' %}Action build finished; open the Action Timeline to inspect the result.{% elif job.type == 'action_narrate' %}Action narration finished; open the Action Timeline to see the polished wording.{% elif job.type == 'chat_turn' %}Chat turn finished; open the Chat tab to read the answer.{% else %}Agent activity for this analysis job is listed below.{% endif %}
+    </div>
+  {% endif %}
+</div>
+
+{% if job.type == 'ingest' %}
+<h2>Runs for this job ({{ job_runs|length }})</h2>
+{% if job_runs %}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Run</th><th>Tool</th><th>Status</th><th>Duration</th><th>Action</th><th>Result</th></tr></thead>
+    <tbody>
+    {% for r in job_runs %}
+      <tr>
+        <td class="mono"><a href="/runs/{{ r.id }}">#{{ r.id }}</a></td>
+        <td class="mono small">{{ r.tool }}</td>
+        <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
+        <td class="small">{{ "%.1fs"|format(r.duration_s) if r.duration_s is not none else "—" }}</td>
+        <td class="small">{{ r.action_summary or r.tool }}</td>
+        <td class="small muted">{{ r.result_summary or r.error or "—" }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty">No container runs associated with this ingest job yet.</div>
+{% endif %}
+{% else %}
+<h2>Agent tool calls for this job ({{ job_agent_calls|length }})</h2>
+{% if job_agent_summary %}
+<div class="small" style="margin-bottom:8px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+  {% for s in job_agent_summary %}
+  <span class="badge">{{ s.tool }} ×{{ s.count }}{% if s.error %} · {{ s.error }} failed{% endif %}</span>
+  {% endfor %}
+</div>
+{% endif %}
+{% if job_agent_calls %}
+<details data-preserve-open="job-agent-calls-{{ job.id }}">
+  <summary class="small">Show {{ job_agent_calls|length }} call(s) across {{ job_agent_steps }} LLM step(s)</summary>
+  <div class="table-wrap" style="margin-top:8px;">
+    <table>
+      <thead><tr><th>Step</th><th>Status</th><th>Tool</th><th>Action</th><th>Result</th></tr></thead>
+      <tbody>
+      {% for c in job_agent_calls %}
+        <tr>
+          <td class="mono">{{ c.step }}</td>
+          <td><span class="badge {{ c.status }}">{{ c.status }}</span></td>
+          <td class="mono small">{{ c.tool_label }}{% if c.run_id %} <a href="/runs/{{ c.run_id }}">run #{{ c.run_id }}</a>{% endif %}</td>
+          <td class="small">{{ c.action }}</td>
+          <td class="small muted">{{ c.result_summary }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% else %}
+<div class="empty">No agent tool calls recorded for this job yet.</div>
+{% endif %}
+{% endif %}
+
+<div class="small muted" style="margin-top:12px;">
+  Links: <a href="/queue">Queue</a> · <a href="/cases/{{ job.case_id }}/process">Process graph</a> ·
+  <a href="/cases/{{ job.case_id }}?tab=runs">Runs &amp; agent tool calls</a>{% if job.type == 'analysis' %} · <a href="/cases/{{ job.case_id }}/agent-log">Agent log</a>{% endif %}{% if job.type == 'session_build' %} · <a href="/cases/{{ job.case_id }}?tab=sessions">Sessions</a>{% endif %}{% if job.type in ('action_build', 'action_narrate') %} · <a href="/cases/{{ job.case_id }}/actions">Action Timeline</a>{% endif %}{% if job.type == 'chat_turn' %} · <a href="/cases/{{ job.case_id }}/chat">Chat</a>{% endif %}
+</div>
+</div>

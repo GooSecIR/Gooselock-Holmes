@@ -1,0 +1,25 @@
+{
+  "name": "thor-lite",
+  "description": "Scan evidence files with THOR (Lite or full edition, selected by the installed binary/config) using the personal license mounted read-only. Scans the selected evidence scope (/dz); for disk/filesystem images it temporarily extracts the filesystem via Dissect into ephemeral scratch, scans it, writes only THOR JSONL detections (/output/thor.json) and HTML report (/output/thor.html), and discards scratch. Not run automatically on disk images; optional for agent/manual use.",
+  "image": "dfir-tool-thor-lite:latest",
+  "args": [
+    "-p",
+    "{input}",
+    "--utc",
+    "--json",
+    "/output/thor.json",
+    "--html",
+    "/output/thor.html"
+  ],
+  "params": {},
+  "secrets": [
+    {
+      "path": "be1b56182d997b9921885484c6376a8f_cdf8383ce0cf5e03eca741437ceb0f5b.lic",
+      "target": "/opt/thor/be1b56182d997b9921885484c6376a8f_cdf8383ce0cf5e03eca741437ceb0f5b.lic"
+    }
+  ],
+  "memory": "3g",
+  "cpus": 2,
+  "timeout": 0,
+  "scratch": true
+}

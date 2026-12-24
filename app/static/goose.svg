@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Gooselock Holmes goose logo">
+  <!-- neck + head -->
+  <path fill="#ffffff" d="M12 64C14 44 20 32 29 26C27 21 28 17 32 14C37 10 46 11 50 17C53 22 52 30 46 34C42 37 37 37 34 36C30 42 27 52 26 64Z"/>
+  <!-- beak -->
+  <path fill="#f59e0b" d="M49 21L63 25C64.5 25.6 64.5 27.4 62.5 28L50 29Z"/>
+  <path fill="#d97706" d="M51 29L62.5 28C60.5 31 55.5 32.5 51.5 32.5Z"/>
+  <!-- eye -->
+  <circle cx="42" cy="21" r="2.2" fill="#10233f"/>
+  <!-- deerstalker hat -->
+  <path fill="#8b5a2b" d="M29 16C30 9 42 6 50 12L49 17C42 15 35 15 30 18Z"/>
+  <path fill="#8b5a2b" d="M49 12C54 11.5 58 13 60 15C56 16.5 52 16.5 49 17Z"/>
+  <path fill="#8b5a2b" d="M29 16C25 16 22 15 20 13C24 12 27 13 30 14Z"/>
+  <path fill="none" stroke="#6b4423" stroke-width="1.2" d="M36 8.5C39 10 42 12 44 15"/>
+</svg>

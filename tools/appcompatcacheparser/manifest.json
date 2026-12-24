@@ -1,0 +1,10 @@
+{
+  "name": "appcompatcacheparser",
+  "description": "Parse AppCompatCache (ShimCache) from SYSTEM registry hive with Eric Zimmerman AppCompatCacheParser. Writes CSV under /output.",
+  "image": "dfir-tool-eztools:latest",
+  "args": ["dotnet", "/opt/eztools/AppCompatCacheParser/AppCompatCacheParser.dll", "-f", "{input}", "--csv", "/output"],
+  "params": {},
+  "memory": "2g",
+  "cpus": 1,
+  "timeout": 600
+}

@@ -1,0 +1,24 @@
+# Runtime data, case databases and evidence outputs
+data/
+*.duckdb
+*.db
+*.log
+
+# Secrets / licenses (never commit)
+secret.key
+*.key
+*.lic
+
+# Python / test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Large generated or third-party tool assets (rebuild per tools/*/README)
+tools/knowledge/data/
+tools/thor-lite/thor-lite-linux_11.0.0.zip
+
+/app/static/handoff/
+
+/tmp/

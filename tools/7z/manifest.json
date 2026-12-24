@@ -1,0 +1,23 @@
+{
+  "name": "7z",
+  "description": "Extract archives (zip, 7z, tar, rar, gz, cab, etc.) into /output/extracted. Use input_artifact_ids=[archive_id].",
+  "image": "dfir-tool-7z:latest",
+  "args": [
+    "7z",
+    "x",
+    "-y",
+    "-o/output/extracted",
+    "-p{password}",
+    "{input}"
+  ],
+  "params": {
+    "password": {
+      "type": "string",
+      "default": "",
+      "description": "Optional archive password. KAPE/collection archives are often protected with password 'infected', which users may forget to supply."
+    }
+  },
+  "memory": "2g",
+  "cpus": 2,
+  "timeout": 900
+}

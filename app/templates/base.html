@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Gooselock Holmes{% endblock %}</title>
+  <link rel="icon" type="image/svg+xml" href="/static/goose.svg">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/vendor/tabulator_simple.min.css">
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap">
+      <a class="brand" href="/cases">{% include "_goose_logo.html" %}<span class="goose-honk" aria-hidden="true">honk!</span>Gooselock Holmes</a>
+      <nav>
+        <a href="/cases">Cases</a>
+        <a href="/cases/new">New Case</a>
+        <a href="/queue">Queue</a>
+        <a href="/tools">Tools</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    {% block content %}{% endblock %}
+  </main>
+  <script src="/static/vendor/htmx.min.js"></script>
+  <script>
+  (function () {
+    var openState = Object.create(null);
+    var pendingSwap = null;
+
+    function detailsKey(el) {
+      if (!el || el.tagName !== "DETAILS") return null;
+      if (el.dataset && el.dataset.preserveOpen) return "preserve:" + el.dataset.preserveOpen;
+      if (el.id) return "id:" + el.id;
+      if (el.dataset && el.dataset.runId) return "run:" + el.dataset.runId;
+      if (el.dataset && el.dataset.callId) return "call:" + el.dataset.callId;
+      if (el.dataset && el.dataset.gentleKey) return "gentle:" + el.dataset.gentleKey;
+      return null;
+    }
+    function saveOpen(root) {
+      (root || document).querySelectorAll("details").forEach(function (el) {
+        var k = detailsKey(el);
+        if (k) openState[k] = el.open;
+      });
+    }
+    function restoreOpen(root) {
+      (root || document).querySelectorAll("details").forEach(function (el) {
+        var k = detailsKey(el);
+        if (k && Object.prototype.hasOwnProperty.call(openState, k)) el.open = openState[k];
+      });
+    }
+    function fieldKey(el) {
+      if (!el || !el.tagName) return null;
+      if (el.dataset && el.dataset.gentleField) return "field:" + el.dataset.gentleField;
+      if (el.id) return "field:#" + el.id;
+      if (el.name) return "field:" + el.tagName.toLowerCase() + ":" + (el.type || "") + ":" + el.name;
+      return null;
+    }
+    function focusKey(el) {
+      if (!el || !el.tagName || el === document.body) return null;
+      if (el.dataset && el.dataset.gentleFocus) return "focus:" + el.dataset.gentleFocus;
+      if (el.id) return "focus:#" + el.id;
+      return fieldKey(el);
+    }
+    function findKeyed(root, key, selector, keyFn) {
+      var found = null;
+      var count = 0;
+      root.querySelectorAll(selector).forEach(function (el) {
+        if (keyFn(el) === key) {
+          count += 1;
+          if (count === 1) found = el;
+        }
+      });
+      return found;
+    }
+    function captureState(target) {
+      var root = (target && target.querySelectorAll) ? target : document;
+      var snap = {
+        oldId: target && target.id ? target.id : null,
+        scrollX: window.scrollX || window.pageXOffset || 0,
+        scrollY: window.scrollY || window.pageYOffset || 0,
+        fields: [], focus: null, scrollables: [], hash: null
+      };
+      root.querySelectorAll("input,textarea,select").forEach(function (el) {
+        var key = fieldKey(el);
+        if (!key) return;
+        var type = (el.type || "").toLowerCase();
+        if (["hidden", "file", "submit", "button", "reset", "image"].indexOf(type) >= 0) return;
+        var item = {key: key};
+        if (type === "checkbox" || type === "radio") item.checked = !!el.checked;
+        else if (el.tagName === "SELECT" && el.multiple) {
+          item.selected = Array.prototype.map.call(el.options, function (o) { return !!o.selected; });
+        } else item.value = el.value;
+        snap.fields.push(item);
+      });
+      var active = document.activeElement;
+      if (active && active !== document.body && (root === document || (root.contains && root.contains(active)))) {
+        var fk = focusKey(active);
+        if (fk) {
+          var focus = {key: fk};
+          if (typeof active.selectionStart === "number" && typeof active.selectionEnd === "number") {
+            focus.selectionStart = active.selectionStart;
+            focus.selectionEnd = active.selectionEnd;
+            if (typeof active.selectionDirection === "string") focus.selectionDirection = active.selectionDirection;
+          }
+          snap.focus = focus;
+        }
+      }
+      root.querySelectorAll("[data-gentle-scroll]").forEach(function (el) {
+        var key = el.getAttribute("data-gentle-scroll") || el.id;
+        if (key) snap.scrollables.push({key: key, top: el.scrollTop, left: el.scrollLeft});
+      });
+      return snap;
+    }
+    function restoreState(snap, target) {
+      if (!snap) return;
+      var root = (target && target.querySelectorAll) ? target : document;
+      if (snap.oldId) {
+        var byId = document.getElementById(snap.oldId);
+        if (byId) root = byId;
+      }
+      snap.fields.forEach(function (item) {
+        var el = findKeyed(root, item.key, "input,textarea,select", fieldKey);
+        if (!el) return;
+        var type = (el.type || "").toLowerCase();
+        try {
+          if (type === "checkbox" || type === "radio") el.checked = !!item.checked;
+          else if (el.tagName === "SELECT" && el.multiple && Array.isArray(item.selected)) {
+            Array.prototype.forEach.call(el.options, function (o, i) { o.selected = !!item.selected[i]; });
+          } else if (typeof item.value === "string") el.value = item.value;
+        } catch (e) {}
+      });
+      if (snap.scrollables.length) {
+        root.querySelectorAll("[data-gentle-scroll]").forEach(function (el) {
+          var key = el.getAttribute("data-gentle-scroll") || el.id;
+          var item = snap.scrollables.filter(function (s) { return s.key === key; })[0];
+          if (item) { try { el.scrollTop = item.top; el.scrollLeft = item.left; } catch (e) {} }
+        });
+      }
+      if (snap.focus) {
+        var fel = null;
+        if (snap.focus.key.indexOf("focus:") === 0) {
+          fel = findKeyed(root, snap.focus.key, "[data-gentle-focus],input,textarea,select,[id]", function (el) {
+            if (el.dataset && el.dataset.gentleFocus) return "focus:" + el.dataset.gentleFocus;
+            if (el.id) return "focus:#" + el.id;
+            return fieldKey(el);
+          });
+        }
+        if (!fel) fel = findKeyed(root, snap.focus.key, "input,textarea,select", fieldKey);
+        if (fel && fel.focus) {
+          try { fel.focus({preventScroll: true}); } catch (e) { try { fel.focus(); } catch (e2) {} }
+          if (typeof snap.focus.selectionStart === "number" && typeof fel.setSelectionRange === "function") {
+            try { fel.setSelectionRange(snap.focus.selectionStart, snap.focus.selectionEnd, snap.focus.selectionDirection || undefined); } catch (e) {}
+          }
+        }
+      }
+      window.scrollTo(snap.scrollX, snap.scrollY);
+    }
+    function responseHash(xhr) {
+      try { return xhr && xhr.getResponseHeader ? xhr.getResponseHeader("X-DFIR-Fragment-Hash") : null; }
+      catch (e) { return null; }
+    }
+    document.addEventListener("toggle", function (ev) {
+      var el = ev.target;
+      if (!el || el.tagName !== "DETAILS") return;
+      var k = detailsKey(el);
+      if (k) openState[k] = el.open;
+    }, true);
+    document.body.addEventListener("htmx:beforeSwap", function (ev) {
+      var detail = ev.detail || {};
+      var target = detail.target;
+      var hash = responseHash(detail.xhr);
+      var trigger = null;
+      try { trigger = detail.xhr && detail.xhr.getResponseHeader ? detail.xhr.getResponseHeader("HX-Trigger") : null; } catch (e) {}
+      if (hash && target && target.dataset && target.dataset.dfirHash === hash && !trigger) {
+        detail.shouldSwap = false;
+        pendingSwap = null;
+        return;
+      }
+      if (detail.shouldSwap === false) return;
+      saveOpen(document);
+      pendingSwap = captureState(target);
+      pendingSwap.hash = hash;
+    });
+    document.body.addEventListener("htmx:afterSwap", function (ev) {
+      var snap = pendingSwap;
+      pendingSwap = null;
+      var target = (snap && snap.oldId && document.getElementById(snap.oldId)) ||
+                   (ev.detail && ev.detail.target) || document;
+      restoreOpen(target);
+      restoreOpen(document);
+      if (snap) {
+        if (snap.hash && target && target.dataset) target.dataset.dfirHash = snap.hash;
+        var apply = function () { restoreState(snap, target); };
+        requestAnimationFrame(apply);
+        setTimeout(function () { requestAnimationFrame(apply); }, 0);
+      }
+    });
+    document.addEventListener("htmx:beforeRequest", function (ev) {
+      if (!document.hidden) return;
+      var elt = ev.detail && ev.detail.elt;
+      var trigger = elt && elt.getAttribute ? (elt.getAttribute("hx-trigger") || "") : "";
+      if (/\bevery\s+[0-9.]+s\b/i.test(trigger) && ev.preventDefault) ev.preventDefault();
+    });
+    window.dfirPageScroll = function () {
+      return {x: window.scrollX || window.pageXOffset || 0, y: window.scrollY || window.pageYOffset || 0};
+    };
+    window.dfirPageRestore = function (snap) {
+      if (!snap) return;
+      var apply = function () { window.scrollTo(snap.x, snap.y); };
+      requestAnimationFrame(apply);
+      setTimeout(function () { requestAnimationFrame(apply); }, 0);
+    };
+    window.dfirCaptureDetails = function (root) {
+      var keys = [];
+      (root || document).querySelectorAll("details[data-preserve-open]").forEach(function (d) {
+        if (d.open) keys.push(d.getAttribute("data-preserve-open"));
+      });
+      return keys;
+    };
+    window.dfirRestoreDetails = function (root, keys) {
+      if (!keys || !keys.length) return;
+      (root || document).querySelectorAll("details[data-preserve-open]").forEach(function (d) {
+        if (keys.indexOf(d.getAttribute("data-preserve-open")) >= 0) d.open = true;
+      });
+    };
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { restoreOpen(document); });
+    else restoreOpen(document);
+  })();
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

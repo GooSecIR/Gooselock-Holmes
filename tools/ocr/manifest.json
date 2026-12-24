@@ -1,0 +1,28 @@
+{
+  "name": "ocr",
+  "description": "OCR one image or scanned PDF artifact using Tesseract (default languages eng+deu). LLM-decided optional tool, never automatic; use when image/PDF text cannot be read directly. Processes pages sequentially with page markers and writes /output/ocr.txt plus /output/ocr.json. Limits pages, DPI, CPU/RAM/time; no network; scoped to one evidence unit.",
+  "image": "dfir-tool-ocr:latest",
+  "args": ["/tool/ocr.py", "{input}"],
+  "params": {
+    "language": {
+      "type": "string",
+      "default": "eng+deu",
+      "description": "Tesseract language list, e.g. eng+deu"
+    },
+    "max_pages": {
+      "type": "integer",
+      "default": 200,
+      "description": "Maximum PDF pages to OCR (1-1000)"
+    },
+    "dpi": {
+      "type": "integer",
+      "default": 200,
+      "description": "PDF render DPI (72-600)"
+    }
+  },
+  "memory": "2g",
+  "cpus": 2,
+  "timeout": 900,
+  "tmpfs": "2g",
+  "mount_evidence": true
+}

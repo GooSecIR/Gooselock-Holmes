@@ -1,0 +1,19 @@
+<div class="tabs case-tabs">
+  <a class="case-tab-overview {{ 'active' if active_tab == 'overview' else '' }}" href="/cases/{{ case.id }}?tab=overview">Overview</a>
+  <a class="case-tab-evidence {{ 'active' if active_tab == 'evidence' else '' }}" href="/cases/{{ case.id }}?tab=evidence">Evidence</a>
+  <a class="case-tab-runs {{ 'active' if active_tab == 'runs' else '' }}" href="/cases/{{ case.id }}?tab=runs">Runs</a>
+  {% if action_timeline_enabled %}
+  <a class="case-tab-sessions {{ 'active' if active_tab == 'sessions' else '' }}" href="/cases/{{ case.id }}/action-sessions">Sessions</a>
+  {% else %}
+  <a class="case-tab-sessions {{ 'active' if active_tab == 'sessions' else '' }}" href="/cases/{{ case.id }}?tab=sessions">Sessions</a>
+  {% endif %}
+  <a class="case-tab-process {{ 'active' if active_tab == 'process' else '' }}" href="/cases/{{ case.id }}/process">Process</a>
+  {% if action_timeline_enabled %}
+  <a class="case-tab-timeline {{ 'active' if active_tab == 'timeline' else '' }}" href="/cases/{{ case.id }}/actions">Timeline</a>
+  <a class="case-tab-deprecated {{ 'active' if active_tab == 'deprecated' else '' }}" href="/cases/{{ case.id }}/deprecated">Deprecated</a>
+  {% else %}
+  <a class="case-tab-timeline {{ 'active' if active_tab == 'timeline' else '' }}" href="/cases/{{ case.id }}/timeline">Timeline</a>
+  {% endif %}
+  <a class="case-tab-chat {{ 'active' if active_tab == 'chat' else '' }}" href="/cases/{{ case.id }}/chat">Chat</a>
+  <a class="case-tab-agent {{ 'active' if active_tab == 'agent' else '' }}" href="/cases/{{ case.id }}/agent-log">Agent log</a>
+</div>

@@ -1,0 +1,13 @@
+{
+  "name": "ripgrep",
+  "description": "Recursive regex content search (ripgrep) over an input file or the whole evidence tree when no input is given. Prints matches with line numbers; also saved to /output/output.txt. Useful for hunting strings, IOCs, webshell patterns, config values.",
+  "image": "dfir-tool-ripgrep:latest",
+  "args": ["/tool/wrap.sh", "rg", "-n", "-S", "--no-messages", "-m", "{max_count}", "{pattern}", "{input}"],
+  "params": {
+    "pattern": {"type": "string", "required": true, "description": "Regular expression to search for"},
+    "max_count": {"type": "integer", "default": 200, "description": "Max matches per file"}
+  },
+  "memory": "1g",
+  "cpus": 1,
+  "timeout": 300
+}

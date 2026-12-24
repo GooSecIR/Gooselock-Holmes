@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Deprecated views — Case {{ case.id }}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ case.id }}">{{ case.id }}</a></div>
+{% include "_case_page_header.html" %}
+{% set active_tab = 'deprecated' %}
+{% include "_case_tabs.html" %}
+
+<h2 style="margin-top:18px;">Deprecated views</h2>
+<div class="card">
+  <p>The legacy timeline and sessions UI are kept here for comparison while the action timeline is being validated on this case.</p>
+  <div style="display:flex; gap:10px; flex-wrap:wrap;">
+    <a class="btn" href="/cases/{{ case.id }}/timeline?view=ai">Legacy AI-flagged timeline</a>
+    <a class="btn secondary" href="/cases/{{ case.id }}/timeline?view=detections">Legacy detections</a>
+    <a class="btn secondary" href="/cases/{{ case.id }}/timeline?view=all">Legacy all events (raw/MFT)</a>
+    <a class="btn secondary" href="/cases/{{ case.id }}?tab=sessions">Legacy sessions</a>
+  </div>
+</div>
+<div class="card small muted">
+  These views use the original event-flag/session model. The new Timeline tab uses deterministic action extraction and grouped evidence, while all raw MFT and event data remains available here.
+</div>
+{% endblock %}

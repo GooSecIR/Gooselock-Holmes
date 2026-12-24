@@ -1,0 +1,6 @@
+FROM python:3.12-slim-trixie
+ENV PYTHONDONTWRITEBYTECODE=1
+RUN pip install --no-cache-dir "dissect.target[full]" dissect.esedb
+COPY --chmod=755 detect_target.sh /tool/detect_target.sh
+COPY --chmod=755 fs.sh /tool/fs.sh
+COPY --chmod=755 tree.py /tool/tree.py

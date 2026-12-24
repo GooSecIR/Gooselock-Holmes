@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% block title %}Sessions — Case {{ case.id }}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ case.id }}">{{ case.id }}</a></div>
+{% include "_case_page_header.html" %}
+{% set active_tab = 'sessions' %}
+{% include "_case_tabs.html" %}
+
+<h2 style="margin-top:18px;">Sessions</h2>
+<div class="card small" style="padding:10px 12px;">
+  Human-readable action chains grouped by host and inactivity gaps. Actions are extracted from the evidence; expand or open an action to verify its supporting events.
+  <a href="/cases/{{ case.id }}/actions">Open the full Action Timeline →</a>
+</div>
+<div class="table-controls">
+  <span class="muted small" id="as-status">Loading sessions…</span>
+  <span style="flex:1;"></span>
+  <select id="as-host" style="padding:5px 8px; border:1px solid #c1c7d0; border-radius:3px;">
+    <option value="">All hosts</option>
+  </select>
+  <input type="search" id="as-search" placeholder="Search sessions, users, actions…" style="max-width:280px; padding:5px 8px; border:1px solid #c1c7d0; border-radius:3px;">
+  <a class="btn secondary" href="/cases/{{ case.id }}/actions">Action Timeline</a>
+</div>
+<div id="as-feed"></div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/tables.js?v=2"></script>
+<script>
+(function () {
+  var caseId = {{ case.id|tojson }};
+  var feed = document.getElementById("as-feed");
+  var statusEl = document.getElementById("as-status");
+  var searchEl = document.getElementById("as-search");
+  var hostEl = document.getElementById("as-host");
+  var allSessions = [];
+
+  function esc(s) { return window.dfirEsc ? dfirEsc(s) : String(s == null ? "" : s); }
+  function badge(sev, text) {
+    var s = String(sev || "info").toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    return '<span class="badge ' + s + '">' + esc(text || s) + '</span>';
+  }
+  function fmtTs(ts) { ts = String(ts || "").replace("T", " "); return ts ? ts.slice(0, 19) : "—"; }
+  function timeOf(ts) { var m = String(ts || "").match(/(\d{2}:\d{2}:\d{2})/); return m ? m[1] : fmtTs(ts); }
+  function fmtDuration(sec) {
+    sec = Math.round(Number(sec || 0));
+    if (sec >= 3600) return Math.floor(sec / 3600) + "h " + Math.floor((sec % 3600) / 60) + "m";
+    if (sec >= 60) return Math.floor(sec / 60) + "m " + (sec % 60) + "s";
+    return sec + "s";
+  }
+
+  function bulletList(items) {
+    return '<ul class="as-bullets">' + items.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join("") + '</ul>';
+  }
+  function renderSummary(s) {
+    var susp = Array.isArray(s.llm_suspicious) ? s.llm_suspicious : [];
+    var ben = Array.isArray(s.llm_benign) ? s.llm_benign : [];
+    if (susp.length || ben.length) {
+      var html = '<div class="as-summary-label">LLM summary</div>';
+      if (susp.length) {
+        html += '<div class="as-bullet-group suspicious"><div class="as-bullet-head suspicious">Suspicious</div>' + bulletList(susp) + '</div>';
+      }
+      if (ben.length) {
+        html += '<div class="as-bullet-group benign"><div class="as-bullet-head benign">Benign</div>' + bulletList(ben) + '</div>';
+      }
+      return html;
+    }
+    if (s.llm_summary) {
+      return '<div class="as-summary-label">LLM summary</div><div class="as-summary-text">' + esc(s.llm_summary) + '</div>';
+    }
+    return '<div class="as-summary-label">Session summary</div><div class="as-summary-text">' + esc(s.summary || "No summary yet.") + '</div>';
+  }
+
+  function render() {
+    var q = String(searchEl.value || "").trim().toLowerCase();
+    var hfilter = String(hostEl.value || "").toLowerCase();
+    var sessions = allSessions.filter(function (s) {
+      if (hfilter && String(s.host || "").toLowerCase() !== hfilter) return false;
+      if (!q) return true;
+      var txt = [s.title, s.host, s.user, s.summary].concat((s.actions || []).map(function (a) { return a.title; })).join(" ").toLowerCase();
+      return txt.indexOf(q) >= 0;
+    });
+    statusEl.textContent = sessions.length + " session" + (sessions.length === 1 ? "" : "s");
+    if (!sessions.length) {
+      feed.innerHTML = '<div class="empty">No sessions yet. Build the action timeline first from the <a href="/cases/' + encodeURIComponent(caseId) + '/actions">Action Timeline</a>.</div>';
+      return;
+    }
+    var html = "";
+    sessions.forEach(function (s) {
+      var flagged = Number(s.flagged_count || 0);
+      var actions = Array.isArray(s.actions) ? s.actions : [];
+      html += '<div class="as-session">' +
+        '<div class="as-session-head">' +
+          '<div><h3>' + esc(s.title || ("Session #" + s.session_id)) + '</h3>' +
+          '<div class="small muted">' + esc(s.host || "unknown host") +
+            (s.user ? ' · users: ' + esc(s.user) : '') + ' · ' +
+            esc(fmtTs(s.start_ts)) + ' → ' + esc(fmtTs(s.end_ts)) +
+            ' · ' + esc(fmtDuration(s.duration_s)) + '</div></div>' +
+          '<div class="as-badges">' +
+            '<span class="badge">' + actions.length + ' actions</span>' +
+            (flagged ? ' ' + badge("high", flagged + " flagged") : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="as-body">' +
+          '<div class="as-summary-col">' +
+            renderSummary(s) +
+          '</div>' +
+          '<div class="as-actions-col">' +
+            '<ol class="as-chain">' +
+            actions.map(function (a) {
+              var href = "/cases/" + encodeURIComponent(caseId) + "/actions?mode=all&focus=" + encodeURIComponent(a.action_id);
+              return '<li class="as-step' + (a.benign ? " benign" : "") + '">' +
+                '<span class="mono small as-step-time">' + esc(timeOf(a.start_ts)) + '</span>' +
+                '<a href="' + href + '" class="as-step-title">' + esc(a.llm_title || a.title || "Action") + '</a>' +
+                '<span class="small muted as-step-meta">· ' + esc(a.evidence_count || 0) + ' evidence <a href="' + href + '">inspect →</a></span>' +
+                '<span class="as-step-badges">' +
+                  badge(a.severity || "info", a.severity || "info") +
+                  (a.benign ? ' <span class="badge benign">benign</span>' : '') +
+                  ' <span class="badge">' + esc(a.action_type || "activity") + '</span>' +
+                '</span>' +
+                '</li>';
+            }).join("") +
+            '</ol>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    });
+    feed.innerHTML = html;
+  }
+
+  fetch("/api/cases/" + encodeURIComponent(caseId) + "/action-sessions", {headers: {Accept: "application/json"}})
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      allSessions = data.sessions || [];
+      var hosts = [];
+      allSessions.forEach(function (s) { if (s.host && hosts.indexOf(s.host) < 0) hosts.push(s.host); });
+      hosts.sort();
+      hosts.forEach(function (h) {
+        var o = document.createElement("option"); o.value = h; o.textContent = h; hostEl.appendChild(o);
+      });
+      render();
+    })
+    .catch(function () { statusEl.textContent = "Failed to load sessions."; });
+  searchEl.addEventListener("input", render);
+  hostEl.addEventListener("change", render);
+})();
+</script>
+{% endblock %}

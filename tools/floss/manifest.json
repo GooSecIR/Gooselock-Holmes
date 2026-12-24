@@ -1,0 +1,10 @@
+{
+  "name": "floss",
+  "description": "Extract and deobfuscate strings from a malware binary using FLARE FLOSS (static/stack/decoded strings). Output saved to /output/output.txt. Slow on large binaries.",
+  "image": "dfir-tool-floss:latest",
+  "args": ["/tool/wrap.sh", "floss", "-j", "{input}"],
+  "params": {},
+  "memory": "3g",
+  "cpus": 2,
+  "timeout": 1200
+}

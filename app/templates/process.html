@@ -1,0 +1,162 @@
+{% extends "base.html" %}
+{% block title %}Process graph — Case {{ case.id }}{% endblock %}
+{% block content %}
+<div class="crumb"><a href="/cases">Cases</a> / <a href="/cases/{{ case.id }}">{{ case.id }}</a></div>
+{% include "_case_page_header.html" %}
+{% set active_tab = 'process' %}
+{% include "_case_tabs.html" %}
+<h2 style="margin-top:18px;">Process graph</h2>
+<div class="muted small" style="margin-bottom:14px;">
+  {{ case.title }} · how evidence is processed by tools and combined, in phase/chronological order.
+  {% if busy %}Live graph — refreshes while the pipeline is active.{% endif %}
+</div>
+
+<div class="card small" style="padding:9px 12px; margin-bottom:12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+  <strong>Legend:</strong>
+  <span><span class="badge ready">done</span> completed (green)</span>
+  <span><span class="badge running">running</span> running now (blue)</span>
+  <span><span class="badge">planned</span> planned / not run yet (grey dashed)</span>
+  <span><span class="badge critical">error</span> failed (red)</span>
+  <span><span class="badge" style="background:#fff;color:#42526e;border:1px solid #6b778c;">evidence</span> evidence source</span>
+  <span><span class="badge" style="background:#EAE6FF;color:#403294;">combined</span> joins multiple evidence sources / context</span>
+</div>
+
+{% include "_process_graph_region.html" %}
+
+<div class="muted small" style="margin-top:10px;">
+  Nodes show the evidence sources, extraction and forensic tools, the combined timeline/context joins, agent tool calls in first-use order
+  (including in-process SQL/evidence calls and container tool runs, with counts, statuses, step ranges and first timestamp), and final
+  outputs. Tool nodes show run status, duration and run number; planned nodes show steps that will run next.
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/vendor/mermaid.min.js"></script>
+<script>
+(function () {
+  var view = { scale: 1, x: 0, y: 0, dragging: false, lastX: 0, lastY: 0, pointerId: null };
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function parts() {
+    var region = document.getElementById("process-graph");
+    if (!region) return null;
+    return {
+      region: region,
+      wrap: region.querySelector(".process-graph-wrap"),
+      canvas: region.querySelector(".process-graph-canvas"),
+      label: region.querySelector("[data-graph-zoom-label]")
+    };
+  }
+  function applyView() {
+    var p = parts();
+    if (!p || !p.canvas) return;
+    p.canvas.style.transform = "translate(" + view.x + "px," + view.y + "px) scale(" + view.scale + ")";
+    if (p.label) p.label.textContent = Math.round(view.scale * 100) + "%";
+  }
+  function resetView() { view.scale = 1; view.x = 0; view.y = 0; applyView(); }
+  function zoomAt(factor, clientX, clientY) {
+    var p = parts();
+    if (!p || !p.wrap) return;
+    var rect = p.wrap.getBoundingClientRect();
+    var px = clientX - rect.left, py = clientY - rect.top;
+    var oldScale = view.scale;
+    var nextScale = clamp(oldScale * factor, 0.25, 5);
+    var k = nextScale / oldScale;
+    view.x = px - (px - view.x) * k;
+    view.y = py - (py - view.y) * k;
+    view.scale = nextScale;
+    applyView();
+  }
+  function zoomCenter(factor) {
+    var p = parts();
+    if (!p || !p.wrap) return;
+    var r = p.wrap.getBoundingClientRect();
+    zoomAt(factor, r.left + r.width / 2, r.top + r.height / 2);
+  }
+  function bindGraph() {
+    var p = parts();
+    if (!p) return;
+    applyView();
+    if (!p.wrap || p.wrap.dataset.zoomBound === "1") return;
+    p.wrap.dataset.zoomBound = "1";
+    p.wrap.addEventListener("wheel", function (ev) {
+      ev.preventDefault();
+      zoomAt(Math.exp(-ev.deltaY * 0.0015), ev.clientX, ev.clientY);
+    }, { passive: false });
+    p.wrap.addEventListener("dblclick", function (ev) { ev.preventDefault(); resetView(); });
+    p.wrap.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== 0) return;
+      view.dragging = true;
+      view.pointerId = ev.pointerId;
+      view.lastX = ev.clientX;
+      view.lastY = ev.clientY;
+      p.wrap.classList.add("dragging");
+      try { p.wrap.setPointerCapture(ev.pointerId); } catch (e) {}
+    });
+    p.wrap.addEventListener("pointermove", function (ev) {
+      if (!view.dragging) return;
+      view.x += ev.clientX - view.lastX;
+      view.y += ev.clientY - view.lastY;
+      view.lastX = ev.clientX;
+      view.lastY = ev.clientY;
+      applyView();
+    });
+    function endDrag() {
+      if (!view.dragging) return;
+      view.dragging = false;
+      p.wrap.classList.remove("dragging");
+      try { if (view.pointerId !== null) p.wrap.releasePointerCapture(view.pointerId); } catch (e) {}
+      view.pointerId = null;
+    }
+    p.wrap.addEventListener("pointerup", endDrag);
+    p.wrap.addEventListener("pointercancel", endDrag);
+  }
+  document.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("[data-graph-zoom]") : null;
+    if (!btn) return;
+    var action = btn.getAttribute("data-graph-zoom");
+    if (action === "in") zoomCenter(1.2);
+    else if (action === "out") zoomCenter(1 / 1.2);
+    else if (action === "reset") resetView();
+  });
+  function initMermaid() {
+    if (!window.mermaid) return;
+    try {
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: "base",
+        themeVariables: {
+          primaryColor: "#DEEBFF",
+          primaryBorderColor: "#0747A6",
+          primaryTextColor: "#172b4d",
+          lineColor: "#8993A4",
+          fontFamily: "-apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif",
+          fontSize: "13px"
+        },
+        flowchart: { htmlLabels: true, curve: "basis", useMaxWidth: true, nodeSpacing: 28, rankSpacing: 36 }
+      });
+    } catch (e) {}
+  }
+  function renderGraph() {
+    if (!window.mermaid) return;
+    var nodes = document.querySelectorAll("#process-graph pre.mermaid");
+    if (!nodes.length) { bindGraph(); return; }
+    try {
+      var result = mermaid.run({ nodes: nodes });
+      if (result && result.then) result.then(bindGraph).catch(function (e) { console.error(e); bindGraph(); });
+      else setTimeout(bindGraph, 0);
+    } catch (e) { console.error(e); bindGraph(); }
+  }
+  var savedScrollY = 0;
+  initMermaid();
+  renderGraph();
+  document.body.addEventListener("htmx:beforeSwap", function () {
+    savedScrollY = window.scrollY || window.pageYOffset || 0;
+  });
+  document.body.addEventListener("htmx:afterSwap", function () {
+    if (document.querySelector("#process-graph pre.mermaid")) renderGraph();
+    requestAnimationFrame(function () { window.scrollTo(0, savedScrollY); });
+    setTimeout(function () { window.scrollTo(0, savedScrollY); }, 50);
+  });
+})();
+</script>
+{% endblock %}

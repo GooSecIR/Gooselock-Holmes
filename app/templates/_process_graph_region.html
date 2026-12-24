@@ -1,0 +1,15 @@
+<div id="process-graph"{% if busy %} hx-get="/cases/{{ case.id }}/fragments/process" hx-trigger="every 10s" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>
+<div class="process-graph-toolbar">
+  <strong class="small">Zoom:</strong>
+  <button type="button" class="pg-zoom-btn" data-graph-zoom="out" title="Zoom out">−</button>
+  <span class="small mono" data-graph-zoom-label>100%</span>
+  <button type="button" class="pg-zoom-btn" data-graph-zoom="in" title="Zoom in">+</button>
+  <button type="button" class="pg-zoom-btn" data-graph-zoom="reset" title="Reset zoom and pan">Reset</button>
+  <span class="small muted">Wheel to zoom · drag to pan · double-click to reset</span>
+</div>
+<div class="process-graph-wrap">
+  <div class="process-graph-canvas">
+    <pre class="mermaid">{{ mermaid_def|safe }}</pre>
+  </div>
+</div>
+</div>

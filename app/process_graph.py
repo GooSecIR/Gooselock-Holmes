@@ -1,0 +1,543 @@
+"""Build a Mermaid flowchart describing the analysis process for a case:
+evidence -> extraction -> forensic tools -> combined timeline/context -> agent loop -> outputs.
+Nodes reflect actual runs (statuses/durations/timestamps) and planned future steps.
+"""
+import json
+from collections import OrderedDict
+
+from . import agent_calls, config, db, timeline
+
+KIND_LABELS = {
+    "evtx": "EVTX logs",
+    "evtx_legacy": "EVT logs",
+    "registry": "Registry hives",
+    "mft": "$MFT",
+    "prefetch": "Prefetch",
+    "lnk": "LNK files",
+    "ese": "ESE/EDB",
+    "ntds": "NTDS",
+    "sqlite": "SQLite DBs",
+    "table": "CSV/table logs",
+    "spreadsheet": "Spreadsheets",
+    "json": "JSON files",
+    "text": "Text/log files",
+    "script": "Scripts",
+    "web_script": "PHP/web scripts",
+    "webshell_candidate": "Uploads PHP (candidates)",
+    "wordpress_config": "wp-config.php",
+    "executable": "Executables",
+    "archive": "Archives",
+    "disk_image": "Disk image",
+    "pdf": "PDF documents",
+    "docx": "Word documents",
+    "pptx": "PowerPoint presentations",
+    "odt": "ODF documents",
+    "odp": "ODF presentations",
+    "email": "Email messages (.eml/.msg)",
+    "sql_dump": "SQL dump",
+}
+
+WINDOWS_KINDS = {"evtx", "evtx_legacy", "registry", "mft", "prefetch", "lnk", "ese", "ntds"}
+EVIDENCE_KINDS = WINDOWS_KINDS
+TIMELINE_TOOLS = ("chainsaw", "hayabusa", "plaso", "thor-lite")
+THOR_AUTO_KINDS = EVIDENCE_KINDS | {"executable", "web_script", "webshell_candidate", "script"}
+
+
+def _esc(s, n=180):
+    s = "" if s is None else str(s)
+    s = (s.replace("&", "&amp;").replace('"', "'").replace("<", "&lt;").replace(">", "&gt;")
+         .replace("|", "/").replace("\n", " ").strip())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _nid(prefix, *parts):
+    raw = "_".join([prefix] + [str(p) for p in parts])
+    return "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in raw)
+
+
+def _ts_short(ts):
+    s = str(ts or "").replace("T", " ")
+    return s[5:16] if len(s) >= 16 else s[:16]
+
+
+def _dur(d):
+    try:
+        d = float(d or 0)
+    except Exception:
+        d = 0
+    if d >= 60:
+        return f"{int(d // 60)}m{int(d % 60):02d}s"
+    return f"{d:.1f}s"
+
+
+def _run_brief(run):
+    if not run:
+        return "planned"
+    st = run["status"]
+    if st == "done":
+        return f"done · {_dur(run.get('duration_s'))} · run #{run['id']}"
+    if st == "running":
+        return f"running · started {_ts_short(run.get('started_at'))} UTC · run #{run['id']}"
+    if st == "error":
+        return f"failed · run #{run['id']}"
+    return f"{st} · run #{run['id']}"
+
+
+def _status_class(run):
+    if not run:
+        return "planned"
+    return {"done": "done", "running": "running", "error": "error"}.get(run["status"], "planned")
+
+
+def build_process_graph(case_id):
+    case = db.get_case(case_id)
+    if not case:
+        return "flowchart TD\n    EMPTY[Case not found]"
+    dzs = db.list_dropzones(case_id)
+    runs = db.query("SELECT * FROM runs WHERE case_id=? ORDER BY id", (case_id,))
+    jobs = db.query("SELECT * FROM jobs WHERE case_id=? ORDER BY id", (case_id,))
+    artifacts = db.query("SELECT * FROM artifacts WHERE case_id=? ORDER BY id", (case_id,))
+    findings = db.query("SELECT * FROM findings WHERE case_id=? ORDER BY id", (case_id,))
+    agent_call_list, agent_steps = agent_calls.collect_agent_calls(case_id)
+    agent_call_groups = agent_calls.summarize_calls(agent_call_list)
+    runs_by_id = {r["id"]: r for r in runs}
+    run_tools = {r["id"]: r["tool"] for r in runs}
+    runs_per_dz = {}
+    for r in runs:
+        runs_per_dz.setdefault(r["dropzone_id"], []).append(r)
+
+    # Timeline/session counters (best-effort read-only)
+    event_count = 0
+    flagged_count = 0
+    event_sources = []
+    session_count = 0
+    try:
+        if timeline.db_path(case_id).exists():
+            timeline.ensure_db(case_id)
+            import duckdb
+            con = duckdb.connect(str(timeline.db_path(case_id)), read_only=True)
+            event_count = con.execute("SELECT COUNT(*) FROM events").fetchall()[0][0]
+            if event_count:
+                event_sources = [r[0] for r in con.execute(
+                    "SELECT tool, COUNT(*) c FROM events GROUP BY tool ORDER BY c DESC").fetchall()]
+            try:
+                session_count = con.execute("SELECT COUNT(*) FROM sessions").fetchall()[0][0]
+            except Exception:
+                session_count = 0
+            con.close()
+            if event_count:
+                flagged_count = len(timeline.flagged_map(case_id))
+    except Exception:
+        pass
+
+    analysis_jobs = [j for j in jobs if j["type"] == "analysis"]
+    latest_analysis = analysis_jobs[-1] if analysis_jobs else None
+    if case["status"] == "analyzed" and (not latest_analysis or latest_analysis["status"] == "done"):
+        analysis_state = "done"
+    elif latest_analysis and latest_analysis["status"] == "running":
+        analysis_state = "running"
+    elif latest_analysis and latest_analysis["status"] == "queued":
+        analysis_state = "planned"
+    elif case["status"] == "analyzing":
+        analysis_state = "running"
+    else:
+        analysis_state = "planned"
+    any_busy = any(j["status"] in ("queued", "running") for j in jobs) or case["status"] in ("ingesting", "analyzing")
+
+    lines = []
+    node_defs = []          # (subgraph, id, label, cls)
+    edges = []              # (a, b, dotted)
+    subgraphs = OrderedDict()
+
+    def add_node(sg, nid, label, cls="done"):
+        node_defs.append((sg, nid, label, cls))
+
+    def add_edge(a, b, dotted=False):
+        for i, (ea, eb, ed) in enumerate(edges):
+            if ea == a and eb == b:
+                if ed and not dotted:
+                    edges[i] = (ea, eb, False)
+                return
+        edges.append((a, b, dotted))
+
+    def sg(name, title):
+        subgraphs[name] = title
+
+    def latest_tool_run(dz_runs, tool):
+        for r in reversed(dz_runs):
+            if r["origin"] == "ingest" and r["tool"] == tool:
+                return r
+        return None
+
+    # ---------------- Phase 1: Evidence & extraction ----------------
+    sg("P1", "1. Evidence units and extraction")
+    unit_specs = []
+
+    def _tree_run(dz_runs, eid):
+        for r in reversed(dz_runs):
+            if r["tool"] == "dissect-fs" and r.get("evidence_id") == eid:
+                try:
+                    p = json.loads(r.get("params_json") or "{}")
+                except Exception:
+                    p = {}
+                if p.get("operation") == "tree":
+                    return r
+        return None
+
+    def _evtx_extract_run(dz_runs, eid):
+        for r in reversed(dz_runs):
+            if r["tool"] == "dissect-fs" and r.get("evidence_id") == eid:
+                try:
+                    p = json.loads(r.get("params_json") or "{}")
+                except Exception:
+                    p = {}
+                if p.get("operation") == "extract" and "winevt" in str(p.get("path", "")).lower():
+                    return r
+        return None
+
+    def _read_tree_summary(unit_arts, dz_dir):
+        for a in unit_arts:
+            if a.get("name") == "tree.json":
+                try:
+                    return json.loads((dz_dir / a["path"]).read_text(encoding="utf-8"))
+                except Exception:
+                    return None
+        return None
+
+    def _unit_run(dz_runs, eid, tool):
+        for r in reversed(dz_runs):
+            if r.get("origin") == "ingest" and r.get("tool") == tool and r.get("evidence_id") == eid:
+                return r
+        return None
+
+    def _unit_tool_run(dz_runs, eid, tools):
+        for r in reversed(dz_runs):
+            if r.get("origin") == "ingest" and r.get("tool") in tools and r.get("evidence_id") == eid:
+                return r
+        return None
+
+    for dz in dzs:
+        dzid = dz["id"]
+        dz_dir = db.dropzone_dir(case_id, dz["name"])
+        dz_arts = [a for a in artifacts if a["dropzone_id"] == dzid]
+        uploads = [a for a in dz_arts if a["source"] == "upload"]
+        roots = [a for a in uploads if (a.get("evidence_id") or a["id"]) == a["id"]]
+        dz_runs = runs_per_dz.get(dzid, [])
+        if not roots:
+            nid = _nid("NOEV", dzid)
+            add_node("P1", nid, f"Dropzone {_esc(dz['name'])}<br/>no uploaded evidence", "planned")
+            continue
+        for root in roots:
+            eid = root.get("evidence_id") or root["id"]
+            unit_arts = [a for a in dz_arts if a.get("evidence_id") == eid]
+            size_s = f"{root['size'] / (1024*1024):.1f} MB" if (root.get("size") or 0) >= 1024 * 1024 else f"{root.get('size') or 0} B"
+            unit_id = _nid("EVU", dzid, eid)
+            add_node(
+                "P1", unit_id,
+                f"Evidence unit #{eid}<br/>{_esc(root['name'], 70)}<br/>{_esc(KIND_LABELS.get(root['kind'], root['kind']))} · {size_s}",
+                "evidence",
+            )
+            anchor = unit_id
+            image_nodes = []
+            if root.get("kind") == "archive":
+                ex_id = _nid("EX", dzid, eid)
+                ex_run = _unit_run(dz_runs, eid, "7z")
+                if ex_run:
+                    ex_label = f"Archive extraction (7z)<br/>{_esc(_run_brief(ex_run))}"
+                    ex_cls = _status_class(ex_run)
+                else:
+                    ex_label = "Archive extraction (7z)<br/>planned"
+                    ex_cls = "planned"
+                add_node("P1", ex_id, ex_label, ex_cls)
+                add_edge(unit_id, ex_id, dotted=(ex_cls == "planned"))
+                anchor = ex_id
+                images = [a for a in unit_arts if a.get("kind") == "disk_image" and a["id"] != root["id"]]
+                for img in images:
+                    img_id = _nid("IMG", dzid, img["id"])
+                    add_node(
+                        "P1", img_id,
+                        f"Extracted image<br/>{_esc(img['name'], 70)}<br/>{_esc(KIND_LABELS.get(img['kind'], img['kind']))} · artifact #{img['id']}",
+                        "evidence",
+                    )
+                    add_edge(ex_id, img_id)
+                    image_nodes.append((img, img_id))
+            elif root.get("kind") == "disk_image":
+                image_nodes.append((root, unit_id))
+            unit_specs.append({
+                "dz": dz, "dzid": dzid, "dz_dir": dz_dir, "eid": eid,
+                "root": root, "unit_arts": unit_arts, "unit_id": unit_id,
+                "anchor": anchor, "image_nodes": image_nodes, "dz_runs": dz_runs,
+            })
+
+    # ---------------- Phase 2: Forensic tools per evidence unit ----------------
+    sg("P2", "2. Per-evidence ingest tools and timeline extraction")
+    dissect_nodes = []
+    tool_nodes_created = 0
+
+    def _attach_timeline(nid, anchor_id, run, label, extra_line=""):
+        nonlocal tool_nodes_created
+        cls = _status_class(run)
+        add_node("P2", nid, f"{label}<br/>{extra_line}{_esc(_run_brief(run))}", cls)
+        add_edge(anchor_id, nid, dotted=(cls == "planned"))
+        add_edge(nid, "TIMELINE", dotted=(cls == "planned"))
+        tool_nodes_created += 1
+
+    for spec in unit_specs:
+        dz = spec["dz"]
+        dzid = spec["dzid"]
+        dz_dir = spec["dz_dir"]
+        eid = spec["eid"]
+        root = spec["root"]
+        unit_arts = spec["unit_arts"]
+        dz_runs = spec["dz_runs"]
+        tree_data = _read_tree_summary(unit_arts, dz_dir)
+
+        content_arts = []
+        for a in unit_arts:
+            src = a.get("source") or ""
+            if src == "upload":
+                content_arts.append(a)
+            elif src.startswith("run:"):
+                try:
+                    rid = int(src.split(":", 1)[1])
+                except Exception:
+                    rid = -1
+                if run_tools.get(rid) == "7z":
+                    content_arts.append(a)
+        kinds = {a["kind"] for a in content_arts if a["kind"] not in ("archive", "unknown")}
+        all_evtx = any(a.get("kind") in ("evtx", "evtx_legacy") for a in unit_arts)
+
+        # Directory/archive evidence flow (no derived or root disk image).
+        if not spec["image_nodes"]:
+            anchor = spec["anchor"]
+            tree_run = _tree_run(dz_runs, eid)
+            if tree_run or config.DISSECT_INGEST:
+                tree_id = _nid("TREE", dzid, eid)
+                cls = _status_class(tree_run)
+                add_node("P2", tree_id, f"Dissect tree summary<br/>compact LLM-readable evidence map<br/>{_esc(_run_brief(tree_run))}", cls)
+                add_edge(anchor, tree_id, dotted=(cls == "planned"))
+                dissect_nodes.append(tree_id)
+                tool_nodes_created += 1
+
+            if kinds & {"evtx", "evtx_legacy"} or all_evtx:
+                for tool, label in (("chainsaw", "chainsaw · EVTX Sigma hunt"), ("hayabusa", "hayabusa · EVTX DFIR timeline")):
+                    run = _unit_run(dz_runs, eid, tool)
+                    nid = _nid("T", dzid, eid, tool)
+                    _attach_timeline(nid, anchor, run, label, "scoped to this evidence unit · ")
+
+            if (kinds & WINDOWS_KINDS and config.DISSECT_INGEST and config.DISSECT_BUNDLE_INGEST) or _unit_run(dz_runs, eid, "dissect-bundle"):
+                run = _unit_run(dz_runs, eid, "dissect-bundle")
+                nid = _nid("T", dzid, eid, "dissect_bundle")
+                cls = _status_class(run)
+                add_node("P2", nid, f"Dissect bundle (scoped)<br/>host · users · apps · services · persistence<br/>{_esc(_run_brief(run))}", cls)
+                add_edge(anchor, nid, dotted=(cls == "planned"))
+                dissect_nodes.append(nid)
+                tool_nodes_created += 1
+
+            if (kinds & EVIDENCE_KINDS and config.PLASO_INGEST) or _unit_run(dz_runs, eid, "plaso"):
+                run = _unit_run(dz_runs, eid, "plaso")
+                nid = _nid("T", dzid, eid, "plaso")
+                _attach_timeline(nid, anchor, run, "Plaso supertimeline (scoped)<br/>log2timeline + psort", "")
+
+            thor_expected = (kinds & THOR_AUTO_KINDS) and config.THOR_INGEST
+            if thor_expected or _unit_run(dz_runs, eid, "thor-lite"):
+                run = _unit_run(dz_runs, eid, "thor-lite")
+                if root.get("kind") != "disk_image":
+                    nid = _nid("T", dzid, eid, "thor_lite")
+                    _attach_timeline(nid, anchor, run, f"{_esc(config.THOR_LABEL)} (automatic, scoped)<br/>YARA / Sigma / IOC detections", "")
+
+            if kinds & {"table", "spreadsheet", "json", "text"}:
+                nid = _nid("CN", dzid, eid)
+                if event_count > 0:
+                    cls, stat = "done", "completed"
+                elif any_busy:
+                    cls, stat = "running", "running / pending finalize"
+                else:
+                    cls, stat = "planned", "pending"
+                add_node("P2", nid, f"Built-in timeline extractors (scoped)<br/>CSV / JSON / logs / file mtimes<br/>{stat}", cls)
+                add_edge(anchor, nid, dotted=(cls == "planned"))
+                add_edge(nid, "TIMELINE", dotted=(cls == "planned"))
+                tool_nodes_created += 1
+
+        # Disk/filesystem image flow.
+        for img, img_node in spec["image_nodes"]:
+            tree_run = _tree_run(dz_runs, eid)
+            tree_id = _nid("TREE", dzid, eid, img["id"])
+            if tree_run or config.DISSECT_INGEST:
+                cls = _status_class(tree_run)
+                add_node("P2", tree_id, f"Dissect image tree summary<br/>compact LLM-readable filesystem map<br/>{_esc(_run_brief(tree_run))}", cls)
+                add_edge(img_node, tree_id, dotted=(cls == "planned"))
+                dissect_nodes.append(tree_id)
+                tool_nodes_created += 1
+
+            os_guess = (tree_data or {}).get("os_guess")
+            dissect_expected = config.DISSECT_INGEST and (os_guess in ("windows", "linux") or not tree_data)
+            if dissect_expected or _unit_tool_run(dz_runs, eid, ("dissect-bundle", "dissect")):
+                run = _unit_tool_run(dz_runs, eid, ("dissect-bundle", "dissect"))
+                nid = _nid("T", dzid, eid, img["id"], "dissect")
+                cls = _status_class(run)
+                add_node("P2", nid, f"Dissect direct artifact queries<br/>image parsed without persistent extraction<br/>{_esc(_run_brief(run))}", cls)
+                add_edge(img_node, nid, dotted=(cls == "planned"))
+                dissect_nodes.append(nid)
+                tool_nodes_created += 1
+
+            has_evtx = bool((tree_data or {}).get("has_windows_evtx")) or all_evtx
+            evtx_run = _evtx_extract_run(dz_runs, eid)
+            evtx_anchor = img_node
+            if has_evtx or evtx_run:
+                evtx_id = _nid("EVTX", dzid, eid, img["id"])
+                cls = _status_class(evtx_run)
+                add_node("P2", evtx_id, f"Dissect extract Windows EVTX<br/>c:/Windows/System32/winevt/Logs/*<br/>{_esc(_run_brief(evtx_run))}", cls)
+                add_edge(img_node, evtx_id, dotted=(cls == "planned"))
+                evtx_anchor = evtx_id
+                tool_nodes_created += 1
+                for tool, label in (("chainsaw", "chainsaw · EVTX Sigma hunt"), ("hayabusa", "hayabusa · EVTX DFIR timeline")):
+                    run = _unit_run(dz_runs, eid, tool)
+                    nid = _nid("T", dzid, eid, img["id"], tool)
+                    _attach_timeline(nid, evtx_anchor, run, label, "extracted-evidence scope · ")
+
+            if config.PLASO_INGEST or _unit_run(dz_runs, eid, "plaso"):
+                run = _unit_run(dz_runs, eid, "plaso")
+                nid = _nid("T", dzid, eid, img["id"], "plaso")
+                _attach_timeline(nid, img_node, run, "Plaso supertimeline (direct on image)<br/>partitions/filesystems", "")
+
+            # THOR is intentionally not automatic for disk images.
+            if not _unit_run(dz_runs, eid, "thor-lite"):
+                nid = _nid("OPT", dzid, eid, img["id"], "thor")
+                add_node(
+                    "P2", nid,
+                    f"Optional: {_esc(config.THOR_LABEL)} via LLM/agent only<br/>ephemeral scratch extraction → scan → discard scratch<br/>not automatic; not persisted",
+                    "planned",
+                )
+                add_edge(img_node, nid, dotted=True)
+
+    if tool_nodes_created == 0:
+        add_node("P2", "TOOLS_PENDING", "Per-evidence forensic tools selected after extraction/classification<br/>Chainsaw / Hayabusa if EVTX · Dissect for images/Windows trees · Plaso · THOR where applicable", "planned")
+        first_anchor = unit_specs[0]["anchor"] if unit_specs else "TIMELINE"
+        add_edge(first_anchor, "TOOLS_PENDING", dotted=True)
+        add_edge("TOOLS_PENDING", "TIMELINE", dotted=True)
+
+    # ---------------- Phase 3: Correlation / combined evidence ----------------
+    sg("P3", "3. Combined timeline and analysis context")
+    tl_cls = "done" if event_count > 0 else ("running" if any_busy and not analysis_state == "planned" else "planned")
+    src_txt = f" · sources: {', '.join(event_sources[:6])}" if event_sources else ""
+    add_node("P3", "TIMELINE", f"Combined timeline (DuckDB)<br/>{event_count} events {_esc(src_txt)}<br/>{flagged_count} AI-flagged events", tl_cls)
+    # Combine timeline + Dissect + evidence context
+    ctx_cls = "done" if event_count > 0 else ("running" if any_busy else "planned")
+    add_node("P3", "CONTEXT", "Combined analysis context<br/>timeline + extracted evidence + Dissect outputs", "join")
+    add_edge("TIMELINE", "CONTEXT", dotted=(event_count == 0))
+    for nid in dissect_nodes:
+        add_edge(nid, "CONTEXT", dotted=False)
+    # ---------------- Phase 4: Agent investigation ----------------
+    sg("P4", "4. Agent investigation and sessions (chronological)")
+    agent_tool_nodes = []
+
+    def _add_agent_call_node(tool, total, done, errs, pending, first_at, min_step, max_step):
+        if running := (pending and not done and not errs):
+            cls = "running"
+            stat = f"{pending} pending" + (f" · {done} done" if done else "")
+        elif errs and not done:
+            cls = "error"
+            stat = f"{errs} failed"
+        elif done:
+            cls = "done"
+            stat = f"{done} done" + (f" · {errs} failed" if errs else "") + (f" · {pending} pending" if pending else "")
+        else:
+            cls = "planned"
+            stat = "planned"
+        if min_step is not None and max_step is not None:
+            step_txt = f"steps {min_step}–{max_step}" if min_step != max_step else f"step {min_step}"
+        else:
+            step_txt = "steps —"
+        nid = _nid("AG", tool)
+        add_node("P4", nid, f"{_esc(tool)} ×{total}<br/>{stat} · {step_txt}<br/>first {_ts_short(first_at)} UTC", cls)
+        add_edge("CONTEXT", nid, dotted=(cls == "planned"))
+        agent_tool_nodes.append(nid)
+
+    if agent_call_groups:
+        for g in agent_call_groups:
+            _add_agent_call_node(
+                g["tool"], g["count"], g["done"], g["error"], g["pending"],
+                g["first_at"], g["min_step"], g["max_step"],
+            )
+    else:
+        # Fallback for older cases without agent_messages: use agent/manual runs.
+        agent_runs = [r for r in runs if r["origin"] in ("agent", "manual")]
+        grouped = OrderedDict()
+        for r in sorted(agent_runs, key=lambda x: (str(x.get("started_at") or ""), x["id"])):
+            grouped.setdefault(r["tool"], []).append(r)
+        for tool, rlist in grouped.items():
+            first = rlist[0]
+            done = sum(1 for r in rlist if r["status"] == "done")
+            errs = sum(1 for r in rlist if r["status"] == "error")
+            pending = sum(1 for r in rlist if r["status"] == "running")
+            _add_agent_call_node(
+                tool, len(rlist), done, errs, pending,
+                first.get("started_at"), None, None,
+            )
+
+    loop_cls = {"done": "done", "running": "running", "planned": "planned"}[analysis_state]
+    if agent_call_list:
+        call_txt = f"{agent_steps} steps · {len(agent_call_list)} tool calls"
+        loop_state_txt = {
+            "done": f"completed · {call_txt} · findings + summary",
+            "running": f"running · {call_txt}",
+            "planned": f"planned · {call_txt}",
+        }[analysis_state]
+    else:
+        loop_state_txt = {"done": "completed · findings + summary", "running": "running · LLM / between tool calls",
+                          "planned": "planned · agent chooses tools next"}[analysis_state]
+    add_node("P4", "AGENT_LOOP", f"LLM analyst loop<br/>{loop_state_txt}", loop_cls)
+    add_edge("CONTEXT", "AGENT_LOOP", dotted=(loop_cls == "planned"))
+    for nid in agent_tool_nodes:
+        add_edge(nid, "AGENT_LOOP")
+    sess_cls = "done" if analysis_state == "done" and session_count > 0 else ("running" if analysis_state == "running" else "planned")
+    add_node("P4", "SESSIONS_BUILD", f"Post-analysis sessions<br/>grouping + LLM labels + actions<br/>{session_count} sessions", sess_cls)
+    add_edge("TIMELINE", "SESSIONS_BUILD", dotted=(sess_cls == "planned"))
+    add_edge("AGENT_LOOP", "SESSIONS_BUILD", dotted=(sess_cls == "planned"))
+
+    # ---------------- Phase 5: Outputs ----------------
+    sg("P5", "5. Outputs")
+    out_tl_cls = "done" if event_count > 0 else "planned"
+    add_node("P5", "OUT_TIMELINE", f"Timeline view<br/>{event_count} events · {flagged_count} flagged", out_tl_cls)
+    add_edge("TIMELINE", "OUT_TIMELINE", dotted=(out_tl_cls == "planned"))
+    out_sess_cls = "done" if analysis_state == "done" and session_count > 0 else "planned"
+    add_node("P5", "OUT_SESSIONS", f"Sessions cards<br/>{session_count} sessions", out_sess_cls)
+    add_edge("SESSIONS_BUILD", "OUT_SESSIONS", dotted=(out_sess_cls == "planned"))
+    out_find_cls = "done" if findings else "planned"
+    sev = {}
+    for f in findings:
+        sev[f["severity"]] = sev.get(f["severity"], 0) + 1
+    sev_txt = " · ".join(f"{k} {v}" for k, v in sorted(sev.items())) if sev else "pending"
+    add_node("P5", "OUT_FINDINGS", f"Findings<br/>{len(findings)} recorded ({_esc(sev_txt)})", out_find_cls)
+    add_edge("AGENT_LOOP", "OUT_FINDINGS", dotted=(out_find_cls == "planned"))
+    out_sum_cls = "done" if case.get("summary") else ("planned")
+    add_node("P5", "OUT_SUMMARY", f"AI summary<br/>{'ready' if case.get('summary') else 'pending'}", out_sum_cls)
+    add_edge("AGENT_LOOP", "OUT_SUMMARY", dotted=(out_sum_cls == "planned"))
+    add_edge("OUT_FINDINGS", "OUT_SUMMARY", dotted=(out_sum_cls == "planned"))
+
+    # ---------------- emit mermaid ----------------
+    out = ["flowchart TD"]
+    by_class = {}
+    for sg_key, title in subgraphs.items():
+        out.append(f'    subgraph {sg_key}["{title}"]')
+        for nsg, nid, label, cls in node_defs:
+            if nsg != sg_key:
+                continue
+            out.append(f'        {nid}["{label}"]')
+            by_class.setdefault(cls, []).append(nid)
+        out.append("    end")
+    for a, b, dotted in edges:
+        out.append(f"    {a} {'-.->' if dotted else '-->'} {b}")
+    out.extend([
+        "    classDef evidence fill:#FFFFFF,stroke:#6B778C,color:#172b4d;",
+        "    classDef done fill:#E3FCEF,stroke:#006644,color:#172b4d;",
+        "    classDef running fill:#DEEBFF,stroke:#0747A6,color:#172b4d;",
+        "    classDef planned fill:#F4F5F7,stroke:#8993A4,stroke-dasharray:4 3,color:#42526E;",
+        "    classDef error fill:#FFEBE6,stroke:#BF2600,color:#172b4d;",
+        "    classDef join fill:#EAE6FF,stroke:#403294,color:#172b4d;",
+    ])
+    for cls, ids in by_class.items():
+        if ids:
+            out.append(f"    class {','.join(dict.fromkeys(ids))} {cls}")
+    return "\n".join(out)

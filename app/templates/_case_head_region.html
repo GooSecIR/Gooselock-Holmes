@@ -1,0 +1,22 @@
+<div id="case-head-region"{% if busy %} hx-get="/cases/{{ case.id }}/fragments/head" hx-trigger="every 5s" hx-swap="outerHTML show:none focus-scroll:false"{% endif %}>
+<div class="page-head">
+  <div>
+    <h1>Case {{ case.id }} — {{ case.title }}</h1>
+    <div class="muted small">
+      <span class="badge {{ case.status }}">{{ case.status }}</span>
+      &nbsp;Created {{ case.created_at }}&nbsp; Updated {{ case.updated_at }}&nbsp; Model {{ llm_model }}
+    </div>
+  </div>
+  <div class="actions">
+    <a class="btn secondary" href="/cases/{{ case.id }}/timeline">Timeline ({{ event_count }}{% if flagged_count %} · {{ flagged_count }} flagged{% endif %})</a>
+    <form class="inline" method="post" action="/cases/{{ case.id }}/analyze">
+      <button class="btn" type="submit" {% if analysis_button_disabled %}disabled{% endif %}>
+        {{ analysis_button_label }}
+      </button>
+    </form>
+  </div>
+</div>
+{% if analysis_hint %}
+<div class="small muted" style="margin-top:4px;">{{ analysis_hint }}</div>
+{% endif %}
+</div>

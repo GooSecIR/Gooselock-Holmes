@@ -1,0 +1,92 @@
+name: gooselock-holmes
+
+x-app-environment: &app-env
+  # The UI spawns tool containers through the host Docker socket.
+  # Keep the host workspace path identical inside the UI container so the
+  # host Docker daemon can resolve evidence/output bind mounts.
+  DFIR_ROOT: ${DFIR_HOST_ROOT:-/mnt/vm/forensics}
+  DFIR_DATA: ${DFIR_HOST_ROOT:-/mnt/vm/forensics}/platform/data
+  DFIR_TOOLS: ${DFIR_HOST_ROOT:-/mnt/vm/forensics}/platform/tools
+  DFIR_KNOWLEDGE_DIR: ${DFIR_HOST_ROOT:-/mnt/vm/forensics}/platform/data/knowledge
+  DFIR_HOST: 0.0.0.0
+  DFIR_PORT: 8899
+  DFIR_EVIDENCE_TIMEZONE: ${DFIR_EVIDENCE_TIMEZONE:-Europe/Berlin}
+  DFIR_KNOWLEDGE_STARTUP_UPDATE: ${DFIR_KNOWLEDGE_STARTUP_UPDATE:-1}
+  DFIR_KNOWLEDGE_AUTO_UPDATE_ON_NEW_CASE: ${DFIR_KNOWLEDGE_AUTO_UPDATE_ON_NEW_CASE:-1}
+  DFIR_KNOWLEDGE_REFRESH_MAX_AGE_HOURS: ${DFIR_KNOWLEDGE_REFRESH_MAX_AGE_HOURS:-24}
+  TZ: ${TZ:-Europe/Berlin}
+  # Leave empty to use DFIR_OPENCODE_AUTH; set DFIR_LLM_API_KEY instead if preferred.
+  DFIR_OPENCODE_AUTH: ${AUTH_FILE:-/home/jy/.local/share/opencode/auth.json}
+
+services:
+  app:
+    build: .
+    image: gooselock-holmes:latest
+    container_name: gooselock-holmes
+    restart: unless-stopped
+    profiles: ["", "single"]
+    command: ["web"]
+    environment:
+      <<: *app-env
+      DFIR_HOST_PORT: ${DFIR_HOST_PORT:-8899}
+    ports:
+      - "${DFIR_HOST_PORT:-8899}:8899"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DFIR_HOST_ROOT:-/mnt/vm/forensics}:${DFIR_HOST_ROOT:-/mnt/vm/forensics}
+      - ${AUTH_FILE:-/home/jy/.local/share/opencode/auth.json}:${AUTH_FILE:-/home/jy/.local/share/opencode/auth.json}:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8899/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # Alternative split deployment. Start with:
+  #   docker compose --profile split up -d --build web worker
+  # If using split, stop/remove the combined `app` service first.
+  web:
+    build: .
+    image: gooselock-holmes:latest
+    container_name: gooselock-holmes-web
+    restart: unless-stopped
+    profiles: ["split"]
+    command: ["server"]
+    environment:
+      <<: *app-env
+    ports:
+      - "${DFIR_HOST_PORT:-8899}:8899"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DFIR_HOST_ROOT:-/mnt/vm/forensics}:${DFIR_HOST_ROOT:-/mnt/vm/forensics}
+      - ${AUTH_FILE:-/home/jy/.local/share/opencode/auth.json}:${AUTH_FILE:-/home/jy/.local/share/opencode/auth.json}:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - worker
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8899/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  worker:
+    build: .
+    image: gooselock-holmes:latest
+    container_name: gooselock-holmes-worker
+    restart: unless-stopped
+    profiles: ["split"]
+    command: ["worker"]
+    environment:
+      <<: *app-env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DFIR_HOST_ROOT:-/mnt/vm/forensics}:${DFIR_HOST_ROOT:-/mnt/vm/forensics}
+      - ${AUTH_FILE:-/home/jy/.local/share/opencode/auth.json}:${AUTH_FILE:-/home/jy/.local/share/opencode/auth.json}:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      disable: true
