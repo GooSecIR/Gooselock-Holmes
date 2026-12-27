@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -231,8 +232,11 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
     manifest = load_manifest(tool)
     if not manifest:
         raise RunnerError(f"Unknown tool: {tool}")
+    local_tool = tool in getattr(config, "LOCAL_TOOLS", set())
+    if local_tool and tool != "volatility3":
+        raise RunnerError(f"Local host fallback is not implemented for tool '{tool}'")
     image = manifest.get("image")
-    if not image_available(image):
+    if not local_tool and not image_available(image):
         raise RunnerError(f"Tool '{tool}' image '{image}' is not built/available")
 
     input_artifact_ids = list(input_artifact_ids or [])
@@ -343,6 +347,16 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
             volumes[str(scope_host)] = {"bind": "/dz", "mode": "ro"}
         else:
             volumes[str(scope_host)] = {"bind": "/dz/" + scope_host.name, "mode": "ro"}
+        # Volatility VMEM images often need a sibling VMware metadata file
+        # (.vmsn/.vmss) with the same stem to resolve memory layers.
+        if tool == "volatility3" and scope_host.is_file():
+            for suffix in (".vmsn", ".vmss", ".vmx", ".nvram", ".vmsd", ".vmns"):
+                sibling = scope_host.with_suffix(suffix)
+                if sibling == scope_host or not sibling.is_file():
+                    continue
+                if not _is_under(sibling, dz_dir):
+                    continue
+                volumes[str(sibling.resolve())] = {"bind": "/dz/" + sibling.name, "mode": "ro"}
     for sec in manifest.get("secrets", []):
         host = Path(sec["path"])
         if not host.is_absolute():
@@ -355,6 +369,10 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
     if tool == "knowledge":
         config.KNOWLEDGE_DIR.mkdir(parents=True, exist_ok=True)
         volumes[str(config.KNOWLEDGE_DIR)] = {"bind": "/knowledge", "mode": "ro"}
+
+    if tool == "volatility3":
+        config.VOLATILITY_SYMBOLS_DIR.mkdir(parents=True, exist_ok=True)
+        volumes[str(config.VOLATILITY_SYMBOLS_DIR)] = {"bind": "/symbols", "mode": "ro"}
 
     scratch_dir = None
     if manifest.get("scratch"):
@@ -381,6 +399,11 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
             "THOR_LABEL": getattr(config, "THOR_LABEL", "THOR Lite"),
             "THOR_BIN": getattr(config, "THOR_BINARY", ""),
         })
+    if tool == "volatility3":
+        env.update({
+            "VOLATILITY_SYMBOLS_DIR": "/symbols",
+            "VOLATILITY_OFFLINE": "1" if getattr(config, "VOLATILITY_OFFLINE", True) else "0",
+        })
     env.update({str(k): str(v) for k, v in (manifest.get("env") or {}).items()})
 
     memory = manifest.get("memory", config.DEFAULT_MEMORY)
@@ -400,56 +423,98 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
     t0 = time.time()
     container = None
     try:
-        with _SEM:
-            cli = client().api
-            hc = dict(
-                binds=volumes,
-                tmpfs={"/tmp": f"rw,size={tmpfs_size},uid=1000,gid=1000,exec"},
-                mem_limit=memory,
-                nano_cpus=int(cpus * 1e9),
-                network_mode=network_mode,
-                read_only=True,
-                cap_drop=["ALL"],
-                security_opt=["no-new-privileges"],
-                pids_limit=256,
-                shm_size=256 * 1024 * 1024,
-            )
-            if cpu_shares:
-                hc["cpu_shares"] = int(cpu_shares)
-            if blkio_weight:
-                hc["blkio_weight"] = int(blkio_weight)
-            code = cli.create_container(
-                image=image,
-                command=args if args else None,
-                volumes=list(volumes.keys()),
-                host_config=cli.create_host_config(**hc),
-                user="1000:1000",
-                working_dir="/output",
-                environment=env,
-                labels={"dfir.tool": tool, "dfir.case": str(case_id), "dfir.run": str(run_id)},
-            )
-            container = cli.inspect_container(code["Id"])
-            cid = code["Id"]
-            cli.start(cid)
-            try:
-                if timeout > 0:
-                    res = cli.wait(cid, timeout=timeout)
-                else:
-                    res = cli.wait(cid)
-                exit_code = res.get("StatusCode", 1)
-            except requests.exceptions.ReadTimeout:
+        if local_tool:
+            # Development fallback: execute the Volatility wrapper directly on
+            # the host using the active Python environment (no Docker daemon).
+            with _SEM:
+                local_tmp = tempfile.mkdtemp(prefix="dfir_vol_tmp_")
                 try:
-                    cli.kill(cid)
-                except DockerException:
-                    pass
-                exit_code = 124
-                status = "timeout"
-                error = f"Timed out after {timeout}s"
-            logs = cli.logs(cid, stdout=True, stderr=True)
-            if isinstance(logs, bytes):
-                log_text = logs.decode("utf-8", errors="replace")
-            else:
-                log_text = str(logs)
+                    script = config.TOOLS_DIR / "volatility3" / "vol_wrap.py"
+                    if not script.exists():
+                        raise RunnerError(f"Local tool wrapper missing: {script}")
+                    local_env = env.copy()
+                    local_env.update({
+                        "VOLATILITY_OUTPUT_DIR": str(run_out),
+                        "VOLATILITY_TMP_DIR": local_tmp,
+                        "VOLATILITY_SYMBOLS_DIR": str(config.VOLATILITY_SYMBOLS_DIR),
+                        "VOLATILITY_OFFLINE": "1" if getattr(config, "VOLATILITY_OFFLINE", True) else "0",
+                        "PYTHONPATH": str(config.TOOLS_DIR / "volatility3"),
+                    })
+                    local_input = scope_host if scope_host is not None else dz_dir
+                    try:
+                        proc = subprocess.run(
+                            [sys.executable, str(script), str(local_input)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            timeout=(timeout if timeout > 0 else None),
+                            env=local_env, cwd=str(run_out),
+                        )
+                        exit_code = proc.returncode
+                        log_text = proc.stdout or ""
+                    except subprocess.TimeoutExpired as exc:
+                        exit_code = 124
+                        status = "timeout"
+                        error = f"Timed out after {timeout}s"
+                        out = exc.stdout or ""
+                        log_text = out.decode("utf-8", errors="replace") if isinstance(out, bytes) else (out or "")
+                finally:
+                    shutil.rmtree(local_tmp, ignore_errors=True)
+        else:
+            with _SEM:
+                cli = client().api
+                try:
+                    _tool_uid, _, _tool_gid = str(getattr(config, "TOOL_USER", "1000:1000")).partition(":")
+                    tmpfs_uid = int(_tool_uid)
+                    tmpfs_gid = int(_tool_gid) if _tool_gid else tmpfs_uid
+                except Exception:
+                    tmpfs_uid, tmpfs_gid = 1000, 1000
+                hc = dict(
+                    binds=volumes,
+                    tmpfs={"/tmp": f"rw,size={tmpfs_size},uid={tmpfs_uid},gid={tmpfs_gid},exec"},
+                    mem_limit=memory,
+                    nano_cpus=int(cpus * 1e9),
+                    network_mode=network_mode,
+                    read_only=True,
+                    cap_drop=["ALL"],
+                    security_opt=["no-new-privileges"],
+                    pids_limit=256,
+                    shm_size=256 * 1024 * 1024,
+                )
+                if cpu_shares:
+                    hc["cpu_shares"] = int(cpu_shares)
+                if blkio_weight:
+                    hc["blkio_weight"] = int(blkio_weight)
+                code = cli.create_container(
+                    image=image,
+                    command=args if args else None,
+                    volumes=list(volumes.keys()),
+                    host_config=cli.create_host_config(**hc),
+                    user=getattr(config, "TOOL_USER", "1000:1000"),
+                    working_dir="/output",
+                    environment=env,
+                    labels={"dfir.tool": tool, "dfir.case": str(case_id), "dfir.run": str(run_id)},
+                )
+                container = cli.inspect_container(code["Id"])
+                cid = code["Id"]
+                cli.start(cid)
+                try:
+                    if timeout > 0:
+                        res = cli.wait(cid, timeout=timeout)
+                    else:
+                        res = cli.wait(cid)
+                    exit_code = res.get("StatusCode", 1)
+                except requests.exceptions.ReadTimeout:
+                    try:
+                        cli.kill(cid)
+                    except DockerException:
+                        pass
+                    exit_code = 124
+                    status = "timeout"
+                    error = f"Timed out after {timeout}s"
+                logs = cli.logs(cid, stdout=True, stderr=True)
+                if isinstance(logs, bytes):
+                    log_text = logs.decode("utf-8", errors="replace")
+                else:
+                    log_text = str(logs)
     except ImageNotFound:
         exit_code = None
         status = "error"
@@ -675,6 +740,11 @@ def _action_summary(tool, manifest, params, inputs):
         return f"Run CyberChef recipe on {target}"
     if tool == "ocr":
         return f"OCR {target} ({p.get('language', 'eng+deu')})"
+    if tool == "volatility3":
+        requested = _short(p.get("plugins", ""), 80)
+        focus = " + code-injection focus" if not requested or "injections" in str(p.get("plugins", "")).lower() or "malfind" in str(p.get("plugins", "")).lower() else ""
+        suffix = f" [{requested}]" if requested else focus
+        return f"Analyze memory image with Volatility 3{suffix}"
     desc = manifest.get("description", "")
     extra = ", ".join(f"{k}={_short(v, 40)}" for k, v in p.items() if k in (manifest.get("params") or {}))
     return f"{tool} on {target}" + (f" [{extra}]" if extra else "") or _short(desc, 100)

@@ -101,7 +101,8 @@ def test_manifest_catalog_all_tools():
     cat = {t["name"]: t for t in runner.tool_catalog()}
     for expected in ["7z", "ripgrep", "strings", "duckdb", "pandas", "dissect",
                      "chainsaw", "hayabusa", "plaso", "capa", "floss",
-                     "mftecmd", "recmd", "amcacheparser", "pecmd", "appcompatcacheparser"]:
+                     "mftecmd", "recmd", "amcacheparser", "pecmd", "appcompatcacheparser",
+                     "volatility3"]:
         assert expected in cat, expected
     assert "thor-lite" in cat
 
@@ -1836,3 +1837,213 @@ def test_fragment_hashes_banner_and_gentle_refresh_markup():
     assert "captureActionExpansion" in actions_tpl and "dfirPageScroll" in actions_tpl
     tables = (Path(__file__).resolve().parents[1] / "app/static/tables.js").read_text()
     assert "opts.resetPage === false" in tables
+
+
+def test_memory_image_classification_and_volatility_manifest(tmp_path):
+    for name in (
+        "host.mem", "host.vmem", "host.lime", "crash.dmp", "host.core",
+        "hiberfile.hiber", "win.crash",
+    ):
+        p = tmp_path / name
+        p.write_bytes(b"dummy memory")
+        assert classify.classify(p, name) == "memory_image", name
+    mem_raw = tmp_path / "memory.raw"
+    mem_raw.write_bytes(b"PAGEDU64" + b"\x00" * 128)
+    assert classify.classify(mem_raw, "memory.raw") == "memory_image"
+    lime = tmp_path / "acq.bin"
+    lime.write_bytes(b"EMiL" + b"\x00" * 128)
+    assert classify.classify(lime, "acq.bin") == "memory_image"
+    disk = tmp_path / "disk.raw"
+    disk.write_bytes(b"NTFS    " + b"\x00" * 512)
+    assert classify.classify(disk, "disk.raw") == "disk_image"
+    assert classify.classify(str(tmp_path / "disk.img"), "disk.img") == "disk_image"
+    assert classify.classify(
+        str(tmp_path / "pid.100.vad.0x1000-0x2000.dmp"),
+        "output/run_1/malfind/pid.100.vad.0x1000-0x2000.dmp",
+    ) == "memory_region"
+
+    m = runner.load_manifest("volatility3")
+    assert m and m["image"] == "dfir-tool-volatility3:latest"
+    assert "plugins" in m["params"] and "dump_injections" in m["params"]
+    assert m["params"]["dump_injections"]["default"] is True
+    assert m["params"]["max_dump_mb"]["default"] == 256
+    assert m["memory"] == "4g" and m["timeout"] == 1800
+    assert runner._action_summary("volatility3", m, {}, []) == "Analyze memory image with Volatility 3 + code-injection focus"
+
+
+def test_memory_image_ingest_routing_and_planned_step(monkeypatch):
+    cid, dz_id = db.create_case("Memory routing", "memory")
+    dz = db.get_dropzone(dz_id)
+    dz_dir = db.dropzone_dir(cid, dz["name"])
+    ev = dz_dir / "evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    mem_p = ev / "host.mem"
+    mem_p.write_bytes(b"PAGEDU64" + b"\x00" * 256)
+    a_mem = runner.register_artifact(cid, dz_id, dz_dir, mem_p)
+    assert a_mem["kind"] == "memory_image"
+
+    monkeypatch.setattr(config, "VOLATILITY_INGEST", True)
+    from app import main
+    planned = main._planned_ingest_steps(cid, dz_id)
+    assert any(s["tool"] == "volatility3" for s in planned)
+
+    calls = []
+
+    def fake_run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None, dropzone_id=None, evidence_id=None, scope_path=None):
+        calls.append({
+            "tool": tool, "params": params or {}, "inputs": list(input_artifact_ids or []),
+            "origin": origin, "case_id": case_id, "dropzone_id": dropzone_id,
+            "evidence_id": evidence_id, "scope_path": scope_path,
+        })
+        return {"status": "done", "run_id": 1, "outputs": []}
+
+    monkeypatch.setattr(ingest.runner, "run_tool", fake_run_tool)
+    monkeypatch.setattr(ingest.runner, "image_available", lambda image: True)
+    normalized = []
+    monkeypatch.setattr(ingest, "_normalize_unit_runs", lambda c, d, e: normalized.append(e) or 0)
+    ingest.ingest_dropzone(cid, dz_id)
+    assert len(calls) == 1
+    c = calls[0]
+    assert c["tool"] == "volatility3"
+    assert c["inputs"] == [a_mem["id"]]
+    assert c["evidence_id"] == a_mem["evidence_id"]
+    assert c["params"].get("dump_injections") is True
+    assert normalized == [a_mem["evidence_id"]]
+    assert db.get_case(cid)["status"] == "ready"
+
+
+def test_volatility3_normalization_injections_and_actions(monkeypatch):
+    cid, dz_id = db.create_case("Memory normalization", "memory dump")
+    dz = db.get_dropzone(dz_id)
+    dz_dir = db.dropzone_dir(cid, dz["name"])
+    ev = dz_dir / "evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    mem_p = ev / "host.mem"
+    mem_p.write_bytes(b"PAGEDU64" + b"\x00" * 512)
+    root = runner.register_artifact(cid, dz_id, dz_dir, mem_p)
+    run_id = db.execute(
+        "INSERT INTO runs(case_id,dropzone_id,evidence_id,origin,tool,status,started_at) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (cid, dz_id, root["evidence_id"], "ingest", "volatility3", "done", db.now()),
+    )
+    out_dir = dz_dir / "output" / f"run_{run_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    files = {
+        "vol_envars.jsonl": [
+            {"PID": 100, "Process": "evil.exe", "Variable": "COMPUTERNAME", "Value": "HOST-MEM", "__children": []},
+            {"PID": 100, "Process": "evil.exe", "Variable": "USERNAME", "Value": "alice", "__children": []},
+        ],
+        "vol_pslist.jsonl": [
+            {"PID": 100, "PPID": 4, "ImageFileName": "evil.exe", "CreateTime": "2025-01-01T10:00:00+00:00",
+             "Threads": 2, "Handles": 10, "Wow64": False, "__children": []},
+        ],
+        "vol_cmdline.jsonl": [
+            {"PID": 100, "Process": "evil.exe", "Args": "powershell.exe -enc SQBFAFgA", "__children": []},
+        ],
+        "vol_netscan.jsonl": [
+            {"Offset": 1234, "Proto": "TCPv4", "LocalAddr": "10.0.0.5", "LocalPort": 50000,
+             "ForeignAddr": "203.0.113.9", "ForeignPort": 443, "State": "ESTABLISHED",
+             "PID": 100, "Owner": "evil.exe", "Created": "2025-01-01T10:05:00+00:00", "__children": []},
+        ],
+        "vol_filescan.jsonl": [
+            {"Offset": 555, "Name": "\\Users\\alice\\AppData\\Local\\Temp\\dropper.exe", "__children": []},
+        ],
+        "vol_dlllist.jsonl": [
+            {"PID": 100, "Process": "evil.exe", "Base": 4194304, "Name": "evil.dll",
+             "Path": "C:\\Temp\\evil.dll", "LoadTime": "2025-01-01T10:01:00+00:00", "__children": []},
+        ],
+        "vol_malfind.jsonl": [
+            {"PID": 100, "Process": "evil.exe", "Start VPN": "0x1000", "End VPN": "0x2000",
+             "Tag": "VadS", "Protection": "PAGE_EXECUTE_READWRITE", "CommitCharge": 1,
+             "PrivateMemory": 1, "File output": "Disabled", "Notes": "MZ header",
+             "Hexdump": "4d 5a ...", "Disasm": "...", "__children": []},
+        ],
+        "vol_ldrmodules.jsonl": [
+            {"Pid": 100, "Process": "evil.exe", "Base": "0x400000", "InLoad": False,
+             "InInit": False, "InMem": False, "MappedPath": "C:\\Temp\\evil.dll", "__children": []},
+            {"Pid": 100, "Process": "evil.exe", "Base": "0x500000", "InLoad": True,
+             "InInit": True, "InMem": True, "MappedPath": "C:\\Windows\\System32\\kernel32.dll", "__children": []},
+        ],
+        "vol_hollowprocesses.jsonl": [
+            {"PID": 100, "Process": "evil.exe",
+             "Notes": "The ImageBaseAddress reported from the PEB does not match SectionBaseAddress",
+             "__children": []},
+        ],
+        "vol_suspicious_threads.jsonl": [
+            {"Process": "evil.exe", "PID": 100, "TID": 555, "Context": "Start", "Address": "0x2000",
+             "VAD Path": "<Non-File Backed Region>", "Note": "not backed by a file", "__children": []},
+        ],
+        "vol_summary.json": {
+            "os": "windows",
+            "plugins": {k: {"status": "done"} for k in (
+                "info", "pslist", "cmdline", "netscan", "filescan", "dlllist",
+                "malfind", "ldrmodules", "hollowprocesses", "suspicious_threads",
+            )},
+            "warnings": [],
+            "dumps": [{"path": "malfind/pid.100.vad.0x1000-0x2000.dmp", "name": "pid.100.vad.0x1000-0x2000.dmp", "size": 4096, "pid": 100}],
+        },
+    }
+    for name, content in files.items():
+        p = out_dir / name
+        if name.endswith(".jsonl"):
+            p.write_text("\n".join(json.dumps(r) for r in content) + "\n", encoding="utf-8")
+        else:
+            p.write_text(json.dumps(content), encoding="utf-8")
+        art = runner.register_artifact(
+            cid, dz_id, dz_dir, p, source=f"run:{run_id}", parent_id=root["id"],
+            rel_path=str(p.relative_to(dz_dir)), evidence_id=root["evidence_id"],
+        )
+        db.execute("INSERT INTO run_outputs(run_id,artifact_id) VALUES(?,?)", (run_id, art["id"]))
+    dump_dir = out_dir / "malfind"
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    dump_p = dump_dir / "pid.100.vad.0x1000-0x2000.dmp"
+    dump_p.write_bytes(b"MZ" + b"\x00" * 64)
+    dump_art = runner.register_artifact(
+        cid, dz_id, dz_dir, dump_p, source=f"run:{run_id}", parent_id=root["id"],
+        rel_path=str(dump_p.relative_to(dz_dir)), evidence_id=root["evidence_id"],
+    )
+    assert dump_art["kind"] == "memory_region"
+    db.execute("INSERT INTO run_outputs(run_id,artifact_id) VALUES(?,?)", (run_id, dump_art["id"]))
+
+    run = db.one("SELECT * FROM runs WHERE id=?", (run_id,))
+    total = ingest.normalize_run(run)
+    assert total > 0
+    assert ingest.normalize_run(run) == 0
+
+    rows = timeline.run_sql(cid, "SELECT source, level, host, user, event_id, src_ip, message, raw FROM events ORDER BY id")["rows"]
+    by_source = {}
+    for r in rows:
+        source, level, host, user, event_id, src_ip, message, raw = r
+        by_source.setdefault(source, []).append(r)
+    for src in (
+        "memory:pslist", "memory:cmdline", "memory:netscan", "memory:filescan",
+        "memory:dlllist", "memory:malfind", "memory:ldrmodules",
+        "memory:hollowprocesses", "memory:suspicious_threads",
+    ):
+        assert src in by_source, src
+    malfind = by_source["memory:malfind"][0]
+    assert malfind[1] == "critical" and malfind[2] == "HOST-MEM" and malfind[3] == "alice"
+    assert "Code injection candidate" in malfind[6] and "MZ header" in malfind[6]
+    assert "Hexdump" not in malfind[7]
+    assert by_source["memory:cmdline"][0][1] == "high"
+    assert by_source["memory:netscan"][0][5] == "203.0.113.9"
+    assert len(by_source["memory:ldrmodules"]) == 1
+    assert by_source["memory:ldrmodules"][0][1] == "high"
+    assert by_source["memory:filescan"][0][1] == "warning"
+
+    from app import actions
+    res = actions.build_actions(cid, dz_id)
+    assert res["actions"] >= 3
+    act_rows = timeline.run_sql(
+        cid, "SELECT action_type, title, severity FROM actions WHERE action_type='code_injection' ORDER BY action_id"
+    )["rows"]
+    assert any("Injected code in evil.exe" in r[1] and r[2] == "critical" for r in act_rows)
+    assert any("Suspicious module mapping in evil.exe" in r[1] for r in act_rows)
+    assert any("Process hollowing indicator in evil.exe" in r[1] for r in act_rows)
+    assert any("Suspicious thread in evil.exe" in r[1] for r in act_rows)
+
+    from app import process_graph
+    graph = process_graph.build_process_graph(cid)
+    assert "Volatility 3 memory analysis" in graph
+    assert "code-injection focus" in graph

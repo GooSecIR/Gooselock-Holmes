@@ -28,6 +28,8 @@ KIND_LABELS = {
     "executable": "Executables",
     "archive": "Archives",
     "disk_image": "Disk image",
+    "memory_image": "Memory image (Volatility 3)",
+    "memory_region": "Injected memory region",
     "pdf": "PDF documents",
     "docx": "Word documents",
     "pptx": "PowerPoint presentations",
@@ -239,6 +241,7 @@ def build_process_graph(case_id):
             )
             anchor = unit_id
             image_nodes = []
+            memory_nodes = []
             if root.get("kind") == "archive":
                 ex_id = _nid("EX", dzid, eid)
                 ex_run = _unit_run(dz_runs, eid, "7z")
@@ -261,12 +264,25 @@ def build_process_graph(case_id):
                     )
                     add_edge(ex_id, img_id)
                     image_nodes.append((img, img_id))
+                memories = [a for a in unit_arts if a.get("kind") == "memory_image" and a["id"] != root["id"]]
+                for mem in memories:
+                    mem_id = _nid("MEM", dzid, mem["id"])
+                    add_node(
+                        "P1", mem_id,
+                        f"Extracted memory image<br/>{_esc(mem['name'], 70)}<br/>{_esc(KIND_LABELS.get('memory_image', 'Memory image'))} · artifact #{mem['id']}",
+                        "evidence",
+                    )
+                    add_edge(ex_id, mem_id)
+                    memory_nodes.append((mem, mem_id))
             elif root.get("kind") == "disk_image":
                 image_nodes.append((root, unit_id))
+            elif root.get("kind") == "memory_image":
+                memory_nodes.append((root, unit_id))
             unit_specs.append({
                 "dz": dz, "dzid": dzid, "dz_dir": dz_dir, "eid": eid,
                 "root": root, "unit_arts": unit_arts, "unit_id": unit_id,
-                "anchor": anchor, "image_nodes": image_nodes, "dz_runs": dz_runs,
+                "anchor": anchor, "image_nodes": image_nodes,
+                "memory_nodes": memory_nodes, "dz_runs": dz_runs,
             })
 
     # ---------------- Phase 2: Forensic tools per evidence unit ----------------
@@ -307,8 +323,8 @@ def build_process_graph(case_id):
         kinds = {a["kind"] for a in content_arts if a["kind"] not in ("archive", "unknown")}
         all_evtx = any(a.get("kind") in ("evtx", "evtx_legacy") for a in unit_arts)
 
-        # Directory/archive evidence flow (no derived or root disk image).
-        if not spec["image_nodes"]:
+        # Directory/archive evidence flow (no derived/root image or memory image).
+        if not spec["image_nodes"] and not spec["memory_nodes"]:
             anchor = spec["anchor"]
             tree_run = _tree_run(dz_runs, eid)
             if tree_run or config.DISSECT_INGEST:
@@ -411,8 +427,34 @@ def build_process_graph(case_id):
                 )
                 add_edge(img_node, nid, dotted=True)
 
+        # Memory image flow (Volatility 3 basic analysis + code-injection focus).
+        for mem, mem_node in spec.get("memory_nodes", []):
+            mem_run = _unit_run(dz_runs, eid, "volatility3")
+            mem_cls = _status_class(mem_run)
+            mem_brief = _esc(_run_brief(mem_run))
+            basic_id = _nid("VOL", dzid, eid, mem["id"], "basic")
+            add_node(
+                "P2", basic_id,
+                "Volatility 3 memory analysis (scoped)<br/>pslist · pstree · psscan · cmdline · netscan · filescan · dlllist<br/>"
+                f"{mem_brief}",
+                mem_cls,
+            )
+            add_edge(mem_node, basic_id, dotted=(mem_cls == "planned"))
+            add_edge(basic_id, "TIMELINE", dotted=(mem_cls == "planned"))
+            inj_id = _nid("VOL", dzid, eid, mem["id"], "injections")
+            add_node(
+                "P2", inj_id,
+                "Volatility 3 code-injection focus<br/>malfind (+dumps) · ldrmodules · hollowprocesses · suspicious_threads<br/>"
+                f"{mem_brief}",
+                mem_cls,
+            )
+            add_edge(basic_id, inj_id, dotted=(mem_cls == "planned"))
+            add_edge(inj_id, "TIMELINE", dotted=(mem_cls == "planned"))
+            dissect_nodes.extend([basic_id, inj_id])
+            tool_nodes_created += 1
+
     if tool_nodes_created == 0:
-        add_node("P2", "TOOLS_PENDING", "Per-evidence forensic tools selected after extraction/classification<br/>Chainsaw / Hayabusa if EVTX · Dissect for images/Windows trees · Plaso · THOR where applicable", "planned")
+        add_node("P2", "TOOLS_PENDING", "Per-evidence forensic tools selected after extraction/classification<br/>Chainsaw / Hayabusa if EVTX · Dissect for images/Windows trees · Volatility 3 for memory images · Plaso · THOR where applicable", "planned")
         first_anchor = unit_specs[0]["anchor"] if unit_specs else "TIMELINE"
         add_edge(first_anchor, "TOOLS_PENDING", dotted=True)
         add_edge("TOOLS_PENDING", "TIMELINE", dotted=True)

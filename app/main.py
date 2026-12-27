@@ -683,11 +683,13 @@ def _planned_ingest_steps(case_id, dz_id):
         windows_kinds = ingest_mod.WINDOWS_KINDS
         evidence_kinds = ingest_mod.EVIDENCE_KINDS
         thor_kinds = ingest_mod.THOR_AUTO_KINDS
+        memory_kinds = ingest_mod.MEMORY_KINDS
     except Exception:
         archive_suffixes = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".cab")
         windows_kinds = {"evtx", "evtx_legacy", "registry", "mft", "prefetch", "lnk", "ese", "ntds"}
         evidence_kinds = windows_kinds
         thor_kinds = evidence_kinds | {"executable", "web_script", "webshell_candidate", "script"}
+        memory_kinds = {"memory_image"}
     roots = db.list_evidence_roots(case_id, dz_id)
     if not roots:
         return []
@@ -735,10 +737,14 @@ def _planned_ingest_steps(case_id, dz_id):
                     content_arts.append(a)
         kinds = {a["kind"] for a in content_arts if a["kind"] not in ("archive", "unknown")}
         images = [a for a in arts if a.get("kind") == "disk_image"]
+        memories = [a for a in arts if a.get("kind") in memory_kinds]
         note = f"evidence #{eid} · {ename}"
 
         if root.get("kind") == "archive" and not has_tool("7z"):
             steps.append({"tool": "7z", "label": f"Extract archive — {ename}", "note": note})
+
+        if memories and config.VOLATILITY_INGEST and not has_tool("volatility3"):
+            steps.append({"tool": "volatility3", "label": "Volatility 3 memory analysis + code-injection scan", "note": note})
 
         if images:
             if config.DISSECT_INGEST and not has_dissect_op("tree"):
@@ -754,7 +760,7 @@ def _planned_ingest_steps(case_id, dz_id):
             if config.PLASO_INGEST and not has_tool("plaso"):
                 steps.append({"tool": "plaso", "label": "Plaso supertimeline (direct on image)", "note": note})
             # THOR is intentionally optional for disk images.
-        elif root.get("kind") != "archive" or has_tool("7z"):
+        elif root.get("kind") != "memory_image" and not memories and (root.get("kind") != "archive" or has_tool("7z")):
             if config.DISSECT_INGEST and not has_dissect_op("tree") and (root.get("kind") == "archive" or has_tool("7z")):
                 steps.append({"tool": "dissect-fs", "label": "Dissect tree summary (directory)", "note": note})
             if (kinds & {"evtx", "evtx_legacy"}) and not has_tool("chainsaw"):

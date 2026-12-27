@@ -16,6 +16,7 @@ EVIDENCE_KINDS = {
     "evtx", "evtx_legacy", "registry", "mft", "prefetch", "lnk", "ese", "ntds",
 }
 WINDOWS_KINDS = EVIDENCE_KINDS
+MEMORY_KINDS = {"memory_image"}
 
 MAX_CONTENT_BYTES = 200 * 1024 * 1024
 MAX_TABLE_ROWS = 200000
@@ -400,6 +401,597 @@ def parse_plaso(path):
         yield events
 
 
+# ---------------------------------------------------------------------------
+# Volatility 3 memory-image normalization
+# ---------------------------------------------------------------------------
+
+_HIGH_RISK_CMD_RE = re.compile(
+    r"(?i)(-enc(?:odedcommand)?\b|frombase64string|downloadstring|invoke-expression|"
+    r"\biex\b|mimikatz|procdump[^\n]*lsass|comsvcs\.dll[^\n]*minidump|"
+    r"certutil[^\n]*(?:-urlcache|-decode)|bitsadmin[^\n]*/transfer|"
+    r"mshta[^\n]*https?://|regsvr32[^\n]*scrobj|rundll32[^\n]*(?:javascript:|http)|"
+    r"wmic[^\n]*process[^\n]*call[^\n]*create|/dev/tcp/|nc\s+-e\b|bash\s+-i\b|"
+    r"sliver|cobalt\s*strike|meterpreter|rubeus|safetykatz|vssadmin[^\n]*delete|"
+    r"wevtutil[^\n]*cl\b|fsutil[^\n]*usn)"
+)
+
+
+def _vol_key(k):
+    return re.sub(r"[^a-z0-9]+", "", str(k or "").lower())
+
+
+def _vol_get(row, *names):
+    if not isinstance(row, dict):
+        return ""
+    lowered = {_vol_key(k): v for k, v in row.items()}
+    for name in names:
+        val = lowered.get(_vol_key(name))
+        if val not in (None, ""):
+            return val
+    return ""
+
+
+def _vol_str(value):
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value).strip()
+
+
+def _vol_bool(value):
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _vol_raw_obj(row):
+    if not isinstance(row, dict):
+        return {}
+    return {k: v for k, v in row.items() if str(k).lower() not in ("hexdump", "disasm")}
+
+
+def _vol_iter_records(path):
+    """Yield flattened row dicts from Volatility JSON/JSONL output including __children."""
+    p = Path(path)
+    if not p.exists() or p.stat().st_size == 0:
+        return
+
+    def walk(obj):
+        if isinstance(obj, list):
+            for item in obj:
+                yield from walk(item)
+            return
+        if not isinstance(obj, dict):
+            return
+        children = obj.get("__children")
+        keys = [k for k in obj if k != "__children"]
+        has_scalar = any(not isinstance(obj[k], (dict, list)) for k in keys)
+        if "__children" in obj or has_scalar:
+            row = {k: v for k, v in obj.items() if k != "__children"}
+            if row:
+                yield row
+            if isinstance(children, list):
+                for child in children:
+                    yield from walk(child)
+            return
+        for k in keys:
+            v = obj[k]
+            if isinstance(v, (dict, list)):
+                yield from walk(v)
+
+    with open(p, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            yield from walk(obj)
+
+
+def _vol_cmdline_level(text):
+    try:
+        if _HIGH_RISK_CMD_RE.search(str(text or "")):
+            return "high"
+    except Exception:
+        pass
+    return "info"
+
+
+def _vol_user_path(path):
+    pl = str(path or "").lower().replace("/", "\\")
+    return any(tok in pl for tok in (
+        "\\users\\", "\\temp\\", "\\appdata\\", "\\downloads\\",
+        "\\programdata\\", "\\$recycle.bin\\", "\\windows\\temp\\",
+    ))
+
+
+def _vol_file_level(path):
+    pl = str(path or "").lower()
+    ext = Path(pl.replace("\\", "/")).suffix.lower()
+    executable_ext = {
+        ".exe", ".dll", ".sys", ".scr", ".ps1", ".bat", ".cmd", ".vbs", ".js",
+        ".jse", ".wsf", ".wsh", ".hta", ".lnk", ".com", ".pif", ".cpl", ".msi",
+        ".jar", ".py", ".sh", ".elf",
+    }
+    if _vol_user_path(path) and ext in executable_ext:
+        return "warning"
+    if any(tok in pl for tok in ("/tmp/", "/dev/shm/", "/var/tmp/")) and (
+        ext in executable_ext or pl.endswith("(deleted)")
+    ):
+        return "warning"
+    return "info"
+
+
+def _vol_event(source, message, *, timestamp=None, host="", user="", src_ip="",
+               event_id="", level="info", raw_obj=None):
+    ts = _to_ts(timestamp, assume_tz="UTC") if timestamp not in (None, "") else None
+    return {
+        "timestamp": ts,
+        "timestamp_raw": _vol_str(timestamp),
+        "source": source,
+        "host": _truncate(_vol_str(host), 200),
+        "user": _truncate(_vol_str(user), 200),
+        "src_ip": _truncate(_vol_str(src_ip), 64),
+        "event_id": _truncate(_vol_str(event_id), 100),
+        "level": level or "info",
+        "message": _truncate(message or "", 4000),
+        "raw": _truncate(json.dumps(raw_obj if raw_obj is not None else {}, ensure_ascii=False, default=str), 8000),
+    }
+
+
+def parse_volatility3_output(plugin, path, host="", pid_users=None, pslist_pids=None):
+    """Convert one Volatility 3 JSONL output file into normalized timeline events."""
+    plugin = str(plugin or "").lower()
+    pid_users = pid_users or {}
+    events = []
+    if not Path(path).exists():
+        return events
+
+    def emit(*args, **kwargs):
+        events.append(_vol_event(*args, **kwargs))
+
+    if plugin == "info":
+        vals = {}
+        for row in _vol_iter_records(path):
+            var = _vol_str(_vol_get(row, "Variable", "Name", "Key"))
+            val = _vol_str(_vol_get(row, "Value", "Data"))
+            if var:
+                vals[var] = val
+        if vals:
+            parts = []
+            for key in ("NTBuildLab", "Major/Minor", "Is64Bit", "NtSystemRoot",
+                        "NtMajorVersion", "NtMinorVersion", "PE Machine", "MachineType",
+                        "KeNumberProcessors"):
+                if vals.get(key):
+                    parts.append(f"{key}={vals[key]}")
+            emit("memory:info", "Memory image OS info: " + (", ".join(parts) or str(vals)[:400]),
+                 timestamp=vals.get("SystemTime"), host=host, event_id=vals.get("NTBuildLab", ""),
+                 raw_obj=vals)
+        return events
+
+    if plugin in ("pslist", "pstree"):
+        if plugin == "pstree":
+            # The process tree is preserved in the vol_pstree artifact; pslist
+            # events carry the same process inventory in the timeline.
+            return events
+        for row in _vol_iter_records(path):
+            if len(events) >= 5000:
+                break
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            ppid = _vol_str(_vol_get(row, "PPID", "Ppid"))
+            name = _vol_str(_vol_get(row, "ImageFileName", "COMM", "Process", "Name"))
+            create = _vol_get(row, "CreateTime", "CREATION TIME", "Creation Time", "Create Time")
+            exit_t = _vol_get(row, "ExitTime", "Exit Time")
+            extras = []
+            for label, keys in (
+                ("threads", ("Threads",)), ("handles", ("Handles",)),
+                ("session", ("SessionId", "Session ID")), ("wow64", ("Wow64",)),
+                ("uid", ("UID",)), ("tids", ("TID",)),
+            ):
+                val = _vol_str(_vol_get(row, *keys))
+                if val:
+                    extras.append(f"{label}={val}")
+            if create:
+                extras.append(f"created={_vol_str(create)}")
+            if exit_t:
+                extras.append(f"exited={_vol_str(exit_t)}")
+            msg = f"Process {name or '(unknown)'} (PID {pid or '?'}, PPID {ppid or '?'})"
+            if extras:
+                msg += " " + ", ".join(extras)
+            emit("memory:pslist", msg, timestamp=create, host=host,
+                 user=pid_users.get(pid, ""), event_id=pid, raw_obj=row)
+        return events
+
+    if plugin == "psscan":
+        for row in _vol_iter_records(path):
+            if len(events) >= 5000:
+                break
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            if pslist_pids and pid in pslist_pids:
+                continue
+            ppid = _vol_str(_vol_get(row, "PPID", "Ppid"))
+            name = _vol_str(_vol_get(row, "ImageFileName", "Process", "Name"))
+            create = _vol_get(row, "CreateTime", "Create Time")
+            exit_t = _vol_get(row, "ExitTime", "Exit Time")
+            msg = f"Process found only by pool scan (hidden/terminated): {name or '(unknown)'} (PID {pid or '?'}, PPID {ppid or '?'})"
+            if create:
+                msg += f", created={_vol_str(create)}"
+            if exit_t:
+                msg += f", exited={_vol_str(exit_t)}"
+            emit("memory:psscan", msg, timestamp=create or exit_t, host=host,
+                 user=pid_users.get(pid, ""), event_id=pid, level="warning", raw_obj=row)
+        return events
+
+    if plugin == "cmdline":
+        for row in _vol_iter_records(path):
+            if len(events) >= 5000:
+                break
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            name = _vol_str(_vol_get(row, "Process", "COMM", "ImageFileName", "Name"))
+            args = _vol_str(_vol_get(row, "Args", "ARGS", "CommandLine", "Cmdline", "Cmd"))
+            if not args or args in ("-", "N/A"):
+                continue
+            lvl = _vol_cmdline_level(args)
+            msg = f"Command line for {name or '(unknown)'} (PID {pid or '?'}): {args}"
+            emit("memory:cmdline", msg, host=host, user=pid_users.get(pid, ""),
+                 event_id=pid, level=lvl, raw_obj=row)
+        return events
+
+    if plugin in ("netscan", "sockstat"):
+        for row in _vol_iter_records(path):
+            if len(events) >= 5000:
+                break
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            if plugin == "sockstat":
+                proto = _vol_str(_vol_get(row, "Proto", "Protocol", "Family"))
+                laddr = _vol_str(_vol_get(row, "Source Addr", "SourceAddr", "LocalAddr"))
+                lport = _vol_str(_vol_get(row, "Source Port", "SourcePort", "LocalPort"))
+                faddr = _vol_str(_vol_get(row, "Destination Addr", "DestinationAddr", "ForeignAddr"))
+                fport = _vol_str(_vol_get(row, "Destination Port", "DestinationPort", "ForeignPort"))
+                owner = _vol_str(_vol_get(row, "Process Name", "Process", "Owner"))
+                state = _vol_str(_vol_get(row, "State"))
+                created = _vol_get(row, "Created", "CreateTime")
+                source = "memory:sockstat"
+            else:
+                proto = _vol_str(_vol_get(row, "Proto", "Protocol"))
+                laddr = _vol_str(_vol_get(row, "LocalAddr", "Local Address"))
+                lport = _vol_str(_vol_get(row, "LocalPort", "Local Port"))
+                faddr = _vol_str(_vol_get(row, "ForeignAddr", "Foreign Address"))
+                fport = _vol_str(_vol_get(row, "ForeignPort", "Foreign Port"))
+                owner = _vol_str(_vol_get(row, "Owner", "Process"))
+                state = _vol_str(_vol_get(row, "State"))
+                created = _vol_get(row, "Created", "CreateTime")
+                source = "memory:netscan"
+            src_ip = faddr if faddr not in ("", "*", "0.0.0.0", "::") else (
+                laddr if laddr not in ("", "*", "0.0.0.0", "::") else ""
+            )
+            msg = (f"Network {proto or 'socket'} {laddr or '*'}:{lport or '*'} -> "
+                   f"{faddr or '*'}:{fport or '*'} state={state or '-'} "
+                   f"PID={pid or '?'} owner={owner or '-'}")
+            emit(source, msg, timestamp=created, host=host, user=pid_users.get(pid, ""),
+                 src_ip=src_ip, event_id=pid, raw_obj=row)
+        return events
+
+    if plugin == "filescan":
+        cap = max(50, getattr(config, "VOLATILITY_MAX_FILESCAN_EVENTS", 2000))
+        suspicious, normal = [], []
+        for row in _vol_iter_records(path):
+            name = _vol_str(_vol_get(row, "Name", "FileName", "File Name", "Path"))
+            if not name:
+                continue
+            lvl = _vol_file_level(name)
+            ev = _vol_event(
+                "memory:filescan", f"File object in memory: {name}", host=host,
+                event_id=_vol_get(row, "Offset", "Offset(V)"), level=lvl, raw_obj=row,
+            )
+            if lvl != "info":
+                if len(suspicious) < cap:
+                    suspicious.append(ev)
+            elif len(normal) < cap:
+                normal.append(ev)
+            if len(suspicious) >= cap and len(normal) >= cap:
+                break
+        events.extend((suspicious + normal)[:cap])
+        return events
+
+    if plugin == "lsof":
+        cap = max(50, getattr(config, "VOLATILITY_MAX_FILE_EVENTS", 2000))
+        suspicious, normal = [], []
+        for row in _vol_iter_records(path):
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            proc = _vol_str(_vol_get(row, "Process", "COMM"))
+            path_v = _vol_str(_vol_get(row, "Path", "File Path", "Name"))
+            if not path_v:
+                continue
+            low = path_v.lower()
+            lvl = "warning" if (
+                low.startswith(("/tmp/", "/dev/shm/", "/var/tmp/", "/run/"))
+                or "(deleted)" in low
+            ) else "info"
+            fd = _vol_str(_vol_get(row, "FD", "Fd"))
+            msg = f"Open file {path_v} by {proc or '(unknown)'} (PID {pid or '?'}"
+            if fd:
+                msg += f", FD {fd}"
+            msg += ")"
+            ev = _vol_event("memory:lsof", msg, host=host, user=pid_users.get(pid, ""),
+                            event_id=pid, level=lvl, raw_obj=row)
+            if lvl != "info":
+                if len(suspicious) < cap:
+                    suspicious.append(ev)
+            elif len(normal) < cap:
+                normal.append(ev)
+            if len(suspicious) >= cap and len(normal) >= cap:
+                break
+        events.extend((suspicious + normal)[:cap])
+        return events
+
+    if plugin == "dlllist":
+        cap = max(50, getattr(config, "VOLATILITY_MAX_DLL_EVENTS", 1500))
+        suspicious, normal = [], []
+        for row in _vol_iter_records(path):
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            proc = _vol_str(_vol_get(row, "Process", "COMM"))
+            name = _vol_str(_vol_get(row, "Name", "BaseDllName"))
+            path_v = _vol_str(_vol_get(row, "Path", "FullDllName"))
+            if not name and not path_v:
+                continue
+            lvl = "warning" if _vol_user_path(path_v) else "info"
+            load_time = _vol_get(row, "LoadTime", "Load Time")
+            msg = f"DLL {name or '(unnamed)'} loaded in {proc or '(unknown)'} (PID {pid or '?'})"
+            msg += f" from {path_v or '(unknown path)'}"
+            ev = _vol_event("memory:dlllist", msg, timestamp=load_time, host=host,
+                            user=pid_users.get(pid, ""), event_id=pid, level=lvl, raw_obj=row)
+            if lvl != "info":
+                if len(suspicious) < cap:
+                    suspicious.append(ev)
+            elif len(normal) < cap:
+                normal.append(ev)
+            if len(suspicious) >= cap and len(normal) >= cap:
+                break
+        events.extend((suspicious + normal)[:cap])
+        return events
+
+    if plugin == "elfs":
+        cap = max(50, getattr(config, "VOLATILITY_MAX_DLL_EVENTS", 1500))
+        suspicious, normal = [], []
+        for row in _vol_iter_records(path):
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            proc = _vol_str(_vol_get(row, "Process", "COMM"))
+            path_v = _vol_str(_vol_get(row, "File Path", "Path", "File"))
+            low = path_v.lower()
+            lvl = "warning" if (
+                not path_v or path_v in ("-", "N/A")
+                or low.startswith(("/tmp/", "/dev/shm/", "/var/tmp/"))
+                or "(deleted)" in low or "/memfd" in low
+            ) else "info"
+            start = _vol_str(_vol_get(row, "Start"))
+            end = _vol_str(_vol_get(row, "End"))
+            msg = f"Mapped ELF {path_v or '(anonymous)'} in {proc or '(unknown)'} (PID {pid or '?'})"
+            if start or end:
+                msg += f" [{start or '?'}-{end or '?'}]"
+            ev = _vol_event("memory:elfs", msg, host=host, user=pid_users.get(pid, ""),
+                            event_id=pid, level=lvl, raw_obj=row)
+            if lvl != "info":
+                if len(suspicious) < cap:
+                    suspicious.append(ev)
+            elif len(normal) < cap:
+                normal.append(ev)
+            if len(suspicious) >= cap and len(normal) >= cap:
+                break
+        events.extend((suspicious + normal)[:cap])
+        return events
+
+    if plugin == "bash":
+        for row in _vol_iter_records(path):
+            if len(events) >= 2000:
+                break
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            proc = _vol_str(_vol_get(row, "Process", "COMM"))
+            cmd = _vol_str(_vol_get(row, "Command", "Cmd", "Args"))
+            if not cmd or cmd in ("-", "N/A"):
+                continue
+            lvl = _vol_cmdline_level(cmd)
+            ts = _vol_get(row, "CommandTime", "Command Time", "Time")
+            msg = f"Bash history ({proc or 'shell'} PID {pid or '?'}): {cmd}"
+            emit("memory:bash", msg, timestamp=ts, host=host,
+                 user=pid_users.get(pid, ""), event_id=pid, level=lvl, raw_obj=row)
+        return events
+
+    if plugin == "lsmod":
+        for row in _vol_iter_records(path):
+            if len(events) >= 1000:
+                break
+            name = _vol_str(_vol_get(row, "Name", "Module", "Mod"))
+            if not name:
+                continue
+            extra = []
+            for k in ("Size", "LoadTime", "Load Address", "Address", "Refcount", "Module"):
+                v = _vol_str(_vol_get(row, k))
+                if v:
+                    extra.append(f"{k}={v}")
+            msg = f"Kernel module: {name}" + (f" ({', '.join(extra)})" if extra else "")
+            emit("memory:lsmod", msg, host=host, event_id=name, raw_obj=row)
+        return events
+
+    if plugin == "malfind":
+        for row in _vol_iter_records(path):
+            if len(events) >= 5000:
+                break
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            proc = _vol_str(_vol_get(row, "Process", "ImageFileName", "Name"))
+            start = _vol_str(_vol_get(row, "Start VPN", "StartVPN", "Start"))
+            end = _vol_str(_vol_get(row, "End VPN", "EndVPN", "End"))
+            tag = _vol_str(_vol_get(row, "Tag"))
+            prot = _vol_str(_vol_get(row, "Protection"))
+            notes = _vol_str(_vol_get(row, "Notes"))
+            file_out = _vol_str(_vol_get(row, "File output", "Dump"))
+            lvl = "critical" if any(x in notes.lower() for x in ("mz header", "pe header")) else "high"
+            msg = (f"Code injection candidate in {proc or '(unknown)'} (PID {pid or '?'}): "
+                   f"VAD {start or '?'}-{end or '?'} protection={prot or '?'} "
+                   f"tag={tag or '?'} notes={notes or '-'}")
+            if file_out and file_out not in ("Disabled", "N/A", "-"):
+                msg += f" dumped={file_out}"
+            emit("memory:malfind", msg, host=host, user=pid_users.get(pid, ""),
+                 event_id=pid, level=lvl, raw_obj=_vol_raw_obj(row))
+        return events
+
+    if plugin == "ldrmodules":
+        for row in _vol_iter_records(path):
+            if len(events) >= 5000:
+                break
+            pid = _vol_str(_vol_get(row, "Pid", "PID"))
+            proc = _vol_str(_vol_get(row, "Process", "ImageFileName"))
+            mapped = _vol_str(_vol_get(row, "MappedPath", "Mapped Path", "Path"))
+            base = _vol_str(_vol_get(row, "Base", "BaseAddress"))
+            in_load = _vol_bool(_vol_get(row, "InLoad", "In Load"))
+            in_init = _vol_bool(_vol_get(row, "InInit", "In Init"))
+            in_mem = _vol_bool(_vol_get(row, "InMem", "In Mem"))
+            if in_load and in_init and in_mem:
+                continue
+            # The process executable itself is normally absent from InInit.
+            if in_load and in_mem and not in_init:
+                continue
+            all_missing = not (in_load or in_init or in_mem)
+            lvl = "high" if all_missing else "warning"
+            msg = (f"Suspicious module mapping in {proc or '(unknown)'} (PID {pid or '?'}): "
+                   f"{mapped or '(no path)'} base={base or '?'} "
+                   f"InLoad={str(in_load).lower()} InInit={str(in_init).lower()} "
+                   f"InMem={str(in_mem).lower()}")
+            emit("memory:ldrmodules", msg, host=host, user=pid_users.get(pid, ""),
+                 event_id=pid, level=lvl, raw_obj=row)
+        return events
+
+    if plugin == "hollowprocesses":
+        for row in _vol_iter_records(path):
+            if len(events) >= 3000:
+                break
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            proc = _vol_str(_vol_get(row, "Process", "ImageFileName"))
+            notes = _vol_str(_vol_get(row, "Notes", "Note", "Reason"))
+            msg = f"Process hollowing indicator in {proc or '(unknown)'} (PID {pid or '?'}): {notes}"
+            emit("memory:hollowprocesses", msg, host=host, user=pid_users.get(pid, ""),
+                 event_id=pid, level="high", raw_obj=row)
+        return events
+
+    if plugin == "suspicious_threads":
+        for row in _vol_iter_records(path):
+            if len(events) >= 5000:
+                break
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            proc = _vol_str(_vol_get(row, "Process", "ImageFileName"))
+            tid = _vol_str(_vol_get(row, "TID", "Tid"))
+            context = _vol_str(_vol_get(row, "Context"))
+            address = _vol_str(_vol_get(row, "Address"))
+            vad = _vol_str(_vol_get(row, "VAD Path", "VADPath", "Path"))
+            note = _vol_str(_vol_get(row, "Note", "Notes"))
+            msg = (f"Suspicious thread in {proc or '(unknown)'} (PID {pid or '?'}, "
+                   f"TID {tid or '?'}) {context or 'start'} addr={address or '?'} "
+                   f"VAD={vad or '?'}: {note}")
+            emit("memory:suspicious_threads", msg, host=host, user=pid_users.get(pid, ""),
+                 event_id=pid, level="high", raw_obj=row)
+        return events
+
+    return events
+
+
+def _vol_identity(plugin_files):
+    host = ""
+    pid_users = {}
+    path = plugin_files.get("envars")
+    if path:
+        for row in _vol_iter_records(path):
+            var = _vol_str(_vol_get(row, "Variable", "Name")).upper()
+            val = _vol_str(_vol_get(row, "Value", "Data"))
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            if not val:
+                continue
+            if var in ("COMPUTERNAME", "HOSTNAME") and not host:
+                host = val
+            elif var in ("USERNAME", "USER") and pid and pid not in pid_users:
+                pid_users[pid] = val
+    return host, pid_users
+
+
+def _normalize_volatility3_run(run, dz, dz_dir):
+    artifacts = _output_artifacts(run["id"])
+    plugin_arts = {}
+    summary_art = None
+    for art in artifacts:
+        name = art.get("name") or ""
+        if name == "vol_summary.json":
+            summary_art = art
+        elif name.startswith("vol_") and name.endswith(".jsonl"):
+            plugin_arts[name[4:-6]] = art
+    plugin_files = {k: dz_dir / a["path"] for k, a in plugin_arts.items()}
+    host, pid_users = _vol_identity(plugin_files)
+    pslist_pids = set()
+    pslist_path = plugin_files.get("pslist")
+    if pslist_path:
+        for row in _vol_iter_records(pslist_path):
+            pid = _vol_str(_vol_get(row, "PID", "Pid"))
+            if pid:
+                pslist_pids.add(pid)
+    preferred = [
+        "info", "pslist", "psscan", "cmdline", "netscan", "sockstat", "filescan",
+        "lsof", "dlllist", "elfs", "bash", "lsmod", "malfind", "ldrmodules",
+        "hollowprocesses", "suspicious_threads",
+    ]
+    order = [k for k in preferred if k in plugin_arts] + [
+        k for k in sorted(plugin_arts) if k not in preferred
+    ]
+    total = 0
+    for key in order:
+        art = plugin_arts[key]
+        try:
+            events = parse_volatility3_output(
+                key, dz_dir / art["path"], host=host, pid_users=pid_users,
+                pslist_pids=pslist_pids,
+            )
+        except Exception as exc:
+            db.set_meta(f"vol_parse_error_{run['id']}_{key}", str(exc)[:500])
+            continue
+        for i in range(0, len(events), EVENT_CHUNK):
+            total += timeline.insert_events(
+                run["case_id"], events[i:i + EVENT_CHUNK], tool="volatility3",
+                artifact_id=art["id"], run_id=run["id"],
+                dropzone_id=run["dropzone_id"],
+            )
+
+    # Surface Volatility/symbol/plugin failures as a timeline warning event.
+    errors = []
+    warnings = []
+    if summary_art:
+        try:
+            summary = json.loads((dz_dir / summary_art["path"]).read_text(encoding="utf-8"))
+            warnings = [str(w) for w in (summary.get("warnings") or []) if w]
+            if summary.get("error"):
+                errors.append(str(summary["error"]))
+            for key, info in (summary.get("plugins") or {}).items():
+                status = (info or {}).get("status")
+                if status in ("error", "timeout"):
+                    errors.append(f"{key}: {(info or {}).get('error') or status}")
+            if errors or (total == 0 and warnings):
+                msg = "Volatility 3 memory analysis issues: " + "; ".join((errors + warnings)[:8])
+                ev = _vol_event(
+                    "memory:volatility3", msg, host=host, event_id="volatility3",
+                    level="high" if total == 0 else "warning", raw_obj={
+                        "os": summary.get("os"), "errors": errors, "warnings": warnings,
+                    },
+                )
+                total += timeline.insert_events(
+                    run["case_id"], [ev], tool="volatility3",
+                    artifact_id=summary_art["id"], run_id=run["id"],
+                    dropzone_id=run["dropzone_id"],
+                )
+        except Exception:
+            pass
+    return total
+
+
 def _output_artifacts(run_id):
     return db.query(
         "SELECT a.* FROM artifacts a JOIN run_outputs ro ON ro.artifact_id=a.id WHERE ro.run_id=? ORDER BY a.id",
@@ -425,7 +1017,7 @@ def normalize_run(run):
         db.set_meta(key, "skipped")
         return 0
     tool = run["tool"]
-    if tool not in ("chainsaw", "hayabusa", "plaso", "thor-lite"):
+    if tool not in ("chainsaw", "hayabusa", "plaso", "thor-lite", "volatility3"):
         db.set_meta(key, "skipped")
         return 0
     dz = db.get_dropzone(run["dropzone_id"])
@@ -433,6 +1025,10 @@ def normalize_run(run):
         db.set_meta(key, "skipped")
         return 0
     dz_dir = db.dropzone_dir(run["case_id"], dz["name"])
+    if tool == "volatility3":
+        total = _normalize_volatility3_run(run, dz, dz_dir)
+        db.set_meta(key, f"ok:{total}")
+        return total
     total = 0
     for art in _output_artifacts(run_id):
         name = art["name"].lower()
@@ -1047,11 +1643,20 @@ def _ingest_image_artifact(case_id, dropzone_id, dz_dir, evidence_id, image_art)
         _safe_run("plaso", {}, [image_art["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
 
 
+def _ingest_memory_artifact(case_id, dropzone_id, dz_dir, evidence_id, mem_art):
+    if not config.VOLATILITY_INGEST:
+        return
+    _safe_run(
+        "volatility3", {"dump_injections": True}, [mem_art["id"]],
+        case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id,
+    )
+
+
 def _normalize_unit_runs(case_id, dropzone_id, evidence_id):
     """Normalize completed ingest tool runs for one evidence unit into timeline events."""
     runs = db.query(
         "SELECT * FROM runs WHERE dropzone_id=? AND evidence_id=? AND origin='ingest' "
-        "AND status='done' AND tool IN ('chainsaw','hayabusa','plaso','thor-lite') ORDER BY id",
+        "AND status='done' AND tool IN ('chainsaw','hayabusa','plaso','thor-lite','volatility3') ORDER BY id",
         (dropzone_id, evidence_id),
     )
     total = 0
@@ -1070,14 +1675,21 @@ def _ingest_evidence_unit(case_id, dropzone_id, dz_dir, evidence_id):
     db.update_dropzone(dropzone_id, ingest_status="scanning")
     kind = root.get("kind") or "unknown"
 
+    if kind == "memory_image":
+        _ingest_memory_artifact(case_id, dropzone_id, dz_dir, evidence_id, root)
+        return
+
     if kind == "archive":
         _extract_archives(case_id, dropzone_id, dz_dir, evidence_id)
         normalize_content(case_id, dropzone_id, evidence_id=evidence_id)
         arts = db.list_evidence_artifacts(dropzone_id, evidence_id)
         images = [a for a in arts if a.get("kind") == "disk_image"]
-        if images:
+        memories = [a for a in arts if a.get("kind") == "memory_image"]
+        if images or memories:
             for img in images:
                 _ingest_image_artifact(case_id, dropzone_id, dz_dir, evidence_id, img)
+            for mem in memories:
+                _ingest_memory_artifact(case_id, dropzone_id, dz_dir, evidence_id, mem)
             return
         scope = None
         runs = db.query(

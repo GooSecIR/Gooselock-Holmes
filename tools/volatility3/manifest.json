@@ -1,0 +1,34 @@
+{
+  "name": "volatility3",
+  "description": "Analyze one memory image artifact with Volatility 3 (Windows/Linux/macOS auto-detected). Runs a basic scoped profile: info/banners, pslist, pstree, psscan, cmdline, network connections (netscan/sockstat), files (filescan/lsof/bash), DLL/ELF mappings (dlllist/elfs), and focuses on code injection with malfind (+ optional capped injected-region dumps), ldrmodules, hollowprocesses, and suspicious_threads. Writes JSONL plugin outputs (/output/vol_*.jsonl), injected-memory dumps under /output/malfind/, and /output/vol_summary.json; ingest normalizes findings into the timeline. Heavy tool; pass the memory image artifact as input_artifact_ids or evidence_id. Offline: Windows/Linux symbol packs can be placed in data/volatility_symbols (mounted read-only at /symbols).",
+  "image": "dfir-tool-volatility3:latest",
+  "args": [
+    "{input}"
+  ],
+  "params": {
+    "plugins": {
+      "type": "string",
+      "default": "",
+      "description": "Optional comma-separated logical plugin keys to run instead of the full default profile (e.g. pslist,pstree,netscan,filescan,dlllist,malfind,ldrmodules,hollowprocesses,suspicious_threads). Aliases: network=network plugins, files=file plugins, dlls=DLL/ELF plugins, injections=code-injection plugins."
+    },
+    "dump_injections": {
+      "type": "boolean",
+      "default": true,
+      "description": "Dump malfind-injected memory regions to /output/malfind (size-capped by max_dump_mb)"
+    },
+    "max_dump_mb": {
+      "type": "integer",
+      "default": 256,
+      "description": "Maximum total size in MB of malfind injected-region dumps (1-4096)"
+    },
+    "plugin_timeout": {
+      "type": "integer",
+      "default": 600,
+      "description": "Per-plugin Volatility timeout in seconds (30-1800); remaining plugins are skipped after the overall budget"
+    }
+  },
+  "memory": "4g",
+  "cpus": 2,
+  "timeout": 1800,
+  "mount_evidence": true
+}

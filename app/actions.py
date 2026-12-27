@@ -607,6 +607,11 @@ def build_actions(case_id, dropzone_id=None):
                       for r in con.execute(
                           "SELECT id,timestamp,source,tool,host,user,event_id,level,message FROM events "
                           "WHERE tool='chainsaw' ORDER BY timestamp,id").fetchall()]
+        mem_rows = [dict(zip(("id", "timestamp", "source", "tool", "host", "user", "event_id", "level", "message", "raw"), r))
+                    for r in con.execute(
+                        "SELECT id,timestamp,source,tool,host,user,event_id,level,message,raw FROM events "
+                        "WHERE tool='volatility3' AND source IN ('memory:malfind','memory:ldrmodules',"
+                        "'memory:hollowprocesses','memory:suspicious_threads') ORDER BY timestamp,id").fetchall()]
     finally:
         con.close()
 
@@ -782,6 +787,154 @@ def build_actions(case_id, dropzone_id=None):
     for row in chain_rows:
         rule, details = _parse_hayabusa_rule(row["message"])
         _add_rule_action(col, rule, details, row, fmap)
+
+    # ---------------------------------------------------------------
+    # 6b. Volatility 3 memory code-injection indicators -> high-signal actions.
+    # ---------------------------------------------------------------
+    def _vol_row_obj(raw):
+        try:
+            obj = json.loads(raw or "{}")
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+    def _vol_id(row, obj, *keys):
+        for k in keys:
+            if obj.get(k) not in (None, ""):
+                return str(obj.get(k)).strip()
+            low = {str(x).lower(): v for x, v in obj.items()}
+            if str(k).lower() in low and low[str(k).lower()] not in (None, ""):
+                return str(low[str(k).lower()]).strip()
+        return str(row.get("event_id") or "").strip()
+
+    def _vol_val(obj, *keys):
+        low = {re.sub(r"[^a-z0-9]+", "", str(k).lower()): v for k, v in obj.items()}
+        for k in keys:
+            key = re.sub(r"[^a-z0-9]+", "", str(k).lower())
+            if low.get(key) not in (None, ""):
+                return low[key]
+        return ""
+
+    def _vol_flag_bool(obj, *keys):
+        val = _vol_val(obj, *keys)
+        if isinstance(val, bool):
+            return val
+        return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+    for row in mem_rows:
+        raw_obj = _vol_row_obj(row.get("raw"))
+        src = str(row.get("source") or "")
+        pid = _vol_id(row, raw_obj, "PID", "Pid")
+        host = str(row.get("host") or "").strip() or primary_host
+        ts = _dt(row.get("timestamp"))
+        ev_user = _pretty_user(row.get("user"))
+        flag_s = flag_sev([row["id"]])
+        eid = int(row["id"])
+
+        if src == "memory:malfind":
+            proc = str(_vol_val(raw_obj, "Process", "ImageFileName", "Name") or "").strip()
+            protection = str(_vol_val(raw_obj, "Protection") or "").strip()
+            notes = str(_vol_val(raw_obj, "Notes") or "").strip()
+            start_vpn = str(_vol_val(raw_obj, "Start VPN", "Start") or "").strip()
+            end_vpn = str(_vol_val(raw_obj, "End VPN", "End") or "").strip()
+            tag = str(_vol_val(raw_obj, "Tag") or "").strip()
+            file_out = str(_vol_val(raw_obj, "File output") or "").strip()
+            sev = "critical" if any(x in notes.lower() for x in ("mz header", "pe header")) else "high"
+            sev = _sev_max(sev, flag_s)
+            subject = proc or f"PID {pid or '?'}"
+            title = f"Injected code in {subject}" + (f" (PID {pid})" if pid and proc else "")
+            summary_bits = []
+            if protection:
+                summary_bits.append(protection)
+            if start_vpn or end_vpn:
+                summary_bits.append(f"{start_vpn or '?'}-{end_vpn or '?'}")
+            if notes:
+                summary_bits.append(notes)
+            region = {
+                "event_id": eid, "pid": pid, "process": proc, "protection": protection,
+                "start": start_vpn, "end": end_vpn, "tag": tag, "notes": notes,
+                "dump": "" if file_out.lower() in ("disabled", "n/a", "-") else file_out,
+            }
+            col.add(
+                action_type="code_injection", title=title, summary=" · ".join(summary_bits),
+                start=ts, end=ts, host=host, user=ev_user, target=proc or f"PID {pid}",
+                severity=sev, benign=False,
+                details={"pid": pid, "process": proc, "regions": [region]},
+                eids=[eid],
+                merge_key=f"malfind|{host.lower()}|{pid}|{_bucket(ts, 60)}",
+                tolerance_s=3600,
+            )
+            continue
+
+        if src == "memory:ldrmodules":
+            proc = str(_vol_val(raw_obj, "Process", "ImageFileName") or "").strip()
+            mapped = str(_vol_val(raw_obj, "MappedPath", "Path") or "").strip()
+            base = str(_vol_val(raw_obj, "Base", "BaseAddress") or "").strip()
+            in_load = _vol_flag_bool(raw_obj, "InLoad")
+            in_init = _vol_flag_bool(raw_obj, "InInit")
+            in_mem = _vol_flag_bool(raw_obj, "InMem")
+            all_missing = not (in_load or in_init or in_mem)
+            sev = _sev_max("high" if all_missing else "medium", flag_s)
+            subject = proc or f"PID {pid or '?'}"
+            title = f"Suspicious module mapping in {subject}" + (f" (PID {pid})" if pid and proc else "")
+            mod = {
+                "event_id": eid, "pid": pid, "process": proc, "path": mapped,
+                "base": base, "InLoad": in_load, "InInit": in_init, "InMem": in_mem,
+            }
+            col.add(
+                action_type="code_injection", title=title,
+                summary=mapped or "(no mapped path)",
+                start=ts, end=ts, host=host, user=ev_user, target=mapped or proc,
+                severity=sev, benign=False,
+                details={"pid": pid, "process": proc, "modules": [mod]},
+                eids=[eid],
+                merge_key=f"ldrmodules|{host.lower()}|{pid}|{_bucket(ts, 60)}",
+                tolerance_s=3600,
+            )
+            continue
+
+        if src == "memory:hollowprocesses":
+            proc = str(_vol_val(raw_obj, "Process", "ImageFileName") or "").strip()
+            notes = str(_vol_val(raw_obj, "Notes", "Note", "Reason") or "").strip()
+            sev = _sev_max("high", flag_s)
+            subject = proc or f"PID {pid or '?'}"
+            title = f"Process hollowing indicator in {subject}" + (f" (PID {pid})" if pid and proc else "")
+            col.add(
+                action_type="code_injection", title=title, summary=notes,
+                start=ts, end=ts, host=host, user=ev_user, target=proc or f"PID {pid}",
+                severity=sev, benign=False,
+                details={"pid": pid, "process": proc, "indicators": [{"event_id": eid, "note": notes}]},
+                eids=[eid],
+                merge_key=f"hollow|{host.lower()}|{pid}|{_bucket(ts, 60)}",
+                tolerance_s=3600,
+            )
+            continue
+
+        if src == "memory:suspicious_threads":
+            proc = str(_vol_val(raw_obj, "Process", "ImageFileName") or "").strip()
+            tid = str(_vol_val(raw_obj, "TID", "Tid") or "").strip()
+            context = str(_vol_val(raw_obj, "Context") or "").strip()
+            address = str(_vol_val(raw_obj, "Address") or "").strip()
+            vad = str(_vol_val(raw_obj, "VAD Path", "VADPath", "Path") or "").strip()
+            note = str(_vol_val(raw_obj, "Note", "Notes") or "").strip()
+            sev = _sev_max("high", flag_s)
+            subject = proc or f"PID {pid or '?'}"
+            title = f"Suspicious thread in {subject}" + (f" (PID {pid})" if pid and proc else "")
+            thread = {
+                "event_id": eid, "pid": pid, "tid": tid, "context": context,
+                "address": address, "vad_path": vad, "note": note,
+            }
+            col.add(
+                action_type="code_injection", title=title,
+                summary=f"TID {tid or '?'} {context or 'start'} {address or ''}".strip() + (f" · {note}" if note else ""),
+                start=ts, end=ts, host=host, user=ev_user, target=vad or proc or f"PID {pid}",
+                severity=sev, benign=False,
+                details={"pid": pid, "process": proc, "threads": [thread]},
+                eids=[eid],
+                merge_key=f"threads|{host.lower()}|{pid}|{_bucket(ts, 60)}",
+                tolerance_s=3600,
+            )
+            continue
 
     # ---------------------------------------------------------------
     # 8. Link duplicate Plaso EVTX evidence + MFT/registry/THOR evidence.

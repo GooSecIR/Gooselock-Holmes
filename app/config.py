@@ -54,6 +54,17 @@ THOR_LABEL = os.environ.get("DFIR_THOR_LABEL", "").strip() or ("THOR" if THOR_FU
 THOR_BINARY = os.environ.get("DFIR_THOR_BINARY", "").strip()
 DISSECT_INGEST = os.environ.get("DFIR_DISSECT_INGEST", "1") == "1"
 DISSECT_BUNDLE_INGEST = os.environ.get("DFIR_DISSECT_BUNDLE_INGEST", "1") == "1"
+VOLATILITY_INGEST = os.environ.get("DFIR_VOLATILITY_INGEST", "1") == "1"
+VOLATILITY_OFFLINE = os.environ.get("DFIR_VOLATILITY_OFFLINE", "1") == "1"
+# Dev-only: tools listed here execute on the host via their Python wrapper
+# instead of Docker. Intended for local development when Docker is unavailable.
+LOCAL_TOOLS = {x.strip() for x in os.environ.get("DFIR_LOCAL_TOOLS", "").split(",") if x.strip()}
+VOLATILITY_SYMBOLS_DIR = Path(
+    os.environ.get("DFIR_VOLATILITY_SYMBOLS", DATA / "volatility_symbols")
+)
+VOLATILITY_MAX_FILESCAN_EVENTS = int(os.environ.get("DFIR_VOLATILITY_MAX_FILESCAN_EVENTS", "2000"))
+VOLATILITY_MAX_DLL_EVENTS = int(os.environ.get("DFIR_VOLATILITY_MAX_DLL_EVENTS", "1500"))
+VOLATILITY_MAX_FILE_EVENTS = int(os.environ.get("DFIR_VOLATILITY_MAX_FILE_EVENTS", "2000"))
 
 # Free models are NOT used by default (Go rejects deepseek-v4.1-flash-free for API clients).
 # Change these two env vars to experiment with other models available to the account.
@@ -102,6 +113,7 @@ def action_timeline_enabled(case_id):
     return str(case_id) in ACTION_TIMELINE_CASES
 
 MAX_TOOL_CONCURRENCY = int(os.environ.get("DFIR_MAX_TOOL_CONCURRENCY", "2"))
+TOOL_USER = os.environ.get("DFIR_TOOL_USER", "1000:1000")
 DEFAULT_MEMORY = os.environ.get("DFIR_DEFAULT_MEMORY", "2g")
 DEFAULT_CPUS = float(os.environ.get("DFIR_DEFAULT_CPUS", "2"))
 DEFAULT_TIMEOUT = int(os.environ.get("DFIR_DEFAULT_TIMEOUT", "600"))
@@ -122,6 +134,7 @@ def ensure_dirs():
     DATA.mkdir(parents=True, exist_ok=True)
     CASES.mkdir(parents=True, exist_ok=True)
     KNOWLEDGE_DIR.mkdir(parents=True, exist_ok=True)
+    VOLATILITY_SYMBOLS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def llm_key():

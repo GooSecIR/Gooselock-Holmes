@@ -14,6 +14,40 @@ DISK_IMAGE_EXT = {
 # Generic container extensions are also used by ordinary binaries/traces. Only
 # classify them as images when their header actually looks like a disk/filesystem.
 AMBIGUOUS_IMAGE_EXT = {".bin", ".001"}
+MEMORY_EXT = {".mem", ".vmem", ".lime", ".dmp", ".crash", ".hiber", ".core"}
+AMBIGUOUS_MEMORY_EXT = {".raw", ".img", ".bin", ".001"}
+
+
+def _looks_like_memory_image(path):
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        with open(p, "rb") as fh:
+            head = fh.read(4096)
+    except Exception:
+        return False
+    if len(head) < 4:
+        return False
+    # LiME, Windows full/kernel/minidump crash dumps, hibernation files.
+    if head[:4] in (b"EMiL", b"MDMP", b"hibr", b"HIBR"):
+        return True
+    if head[:8] in (b"PAGEDUMP", b"PAGEDU64"):
+        return True
+    # Linux ELF core dumps (e_type == ET_CORE) are memory images too.
+    if head[:4] == b"\x7fELF" and len(head) >= 18:
+        e_type = head[16] | (head[17] << 8)
+        if e_type == 4:
+            return True
+    return False
+
+
+def _looks_like_memory_name(name, rel=""):
+    s = f"{name} {rel}".lower()
+    return (
+        any(tok in s for tok in ("memory", "memdump", "mem_dump", "ramdump", "ram_dump", ".lime", ".vmem"))
+        or s.startswith("mem.") or s.startswith("ram.")
+    )
 
 
 def _looks_like_disk_image(path):
@@ -81,11 +115,25 @@ def classify(path, rel_path=None):
         return "prefetch"
     if ext == ".lnk":
         return "lnk"
+    if name == "hiberfil.sys":
+        return "memory_image"
     if ext in ESE_EXT or name.endswith(".edb"):
         return "ese"
     if ext in SQLITE_EXT:
         return "sqlite"
+    # Volatility malfind/elf dump regions (e.g. pid.123.vad.0x...-0x....dmp)
+    # are injected-memory extracts, not full memory images.
+    if ("/malfind/" in rel or "\\malfind\\" in rel or rel.startswith("malfind/")) and name.endswith(".dmp"):
+        return "memory_region"
+    if name.endswith(".dmp") and ".vad." in name and name.startswith("pid."):
+        return "memory_region"
+    if ext in MEMORY_EXT:
+        return "memory_image"
+    if ext in AMBIGUOUS_MEMORY_EXT and _looks_like_memory_image(p):
+        return "memory_image"
     if ext in DISK_IMAGE_EXT:
+        if ext in AMBIGUOUS_MEMORY_EXT and not _looks_like_disk_image(p) and _looks_like_memory_name(name, rel):
+            return "memory_image"
         return "disk_image"
     if ext in AMBIGUOUS_IMAGE_EXT and _looks_like_disk_image(p):
         return "disk_image"

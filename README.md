@@ -110,6 +110,15 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
   applicable; table/log-only archives use built-in normalizers only. Heavy tools require evidence scope and never scan all evidence
   together. THOR on disk images is **optional via the agent**: it extracts to ephemeral scratch inside the THOR container, writes
   only results, and discards scratch.
+- **Memory images:** classified `memory_image` and automatically sent to the scoped `volatility3` tool during ingest. The default
+  profile runs OS/kernel info, `pslist`, `pstree`, `psscan` (hidden/exited process delta), `cmdline`, `envars`, network
+  (`netscan`/`sockstat`), files (`filescan`/`lsof`, Linux `bash` history), DLL/ELF mappings (`dlllist`/`elfs`), and a code-injection
+  focus: `malfind` with capped injected-region dumps (`/output/malfind/`, default 256 MB), `ldrmodules` (unlinked modules),
+  `hollowprocesses`, and `suspicious_threads`. Each plugin writes `/output/vol_<name>.jsonl` plus `/output/vol_summary.json`;
+  ingest normalizes them into `memory:*` timeline events (host/user derived from envars where available) and the action layer emits
+  high-signal `code_injection` actions with critical severity for MZ/PE-header malfind hits. Volatility 3 runs offline
+  (`network: none`); put symbol packs/ISFs in `data/volatility_symbols/` (mounted read-only at `/symbols`). The agent can re-run
+  `volatility3` with `plugins=...` (or `injections`) for a targeted pass and triage dumped regions with `strings`/`capa`/`floss`.
 - `/cases/<id>/agent-log` — full LLM/tool transcript audit trail.
 - `/runs/<id>` — full run details, action/result summaries, outputs, log tail.
 
@@ -137,6 +146,8 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | `DFIR_THOR_LABEL` | derived | Optional explicit UI/agent label override (`THOR` / `THOR Lite`) |
 | `DFIR_THOR_BINARY` | unset | Optional explicit binary path inside the THOR container (wrapper otherwise auto-detects full then Lite binary) |
 | `DFIR_DISSECT_INGEST` / `DFIR_DISSECT_BUNDLE_INGEST` | `1` | Auto-run `dissect-bundle` during ingest for Windows/KAPE evidence |
+| `DFIR_VOLATILITY_INGEST` | `1` | Auto-run Volatility 3 memory analysis for `memory_image` evidence during ingest |
+| `DFIR_VOLATILITY_SYMBOLS` | `data/volatility_symbols` | Host symbol-pack directory mounted read-only at `/symbols` for offline Volatility 3 runs (place `windows.zip`/`linux.zip` or ISF JSONs there) |
 | `DFIR_LLM_API_KEY` | unset | If unset, key loaded at runtime from `~/.local/share/opencode/auth.json` (`opencode-go.key`) |
 | `DFIR_DATA` | `platform/data` | Data directory (SQLite + cases + DuckDB timelines) |
 | `DFIR_PORT` | `8899` | Web UI port |
@@ -153,7 +164,8 @@ platform/
     runner.py     Docker runner: manifest tools, r/o evidence, r/w output, none-network unless manifest network=bridge,
                   non-root/read-only/caps dropped/mem-cpu caps, optional no-timeout, lineage hashing, action/result summaries
     ingest.py     Tier-1: 7z extraction, generic timeline extractors (CSV/TSV/XLSX/JSON/JSONL/tabular AAP, web access logs,
-                  text logs, filesystem mtimes), chainsaw/hayabusa/plaso/thor normalization, dissect-bundle, sessions rebuild
+                  text logs, filesystem mtimes), chainsaw/hayabusa/plaso/thor normalization, Volatility 3 memory-image
+                  normalization, dissect-bundle, sessions rebuild
     timeline.py   per-case DuckDB events (incl. src_ip), filters, read-only SQL, flagged_map, sessions + LLM enrichment
     agent.py      LLM loop + tools; findings-aware summary; sessions rebuild at end
     llm.py        OpenAI-compatible client (OpenCode Go headers, retries)
@@ -183,6 +195,7 @@ heavy tools require explicit scope. Optional THOR image runs add an ephemeral `/
 | chainsaw / hayabusa | dfir-tool-chainsaw / hayabusa | Sigma/DFIR EVTX hunting + timeline (auto in ingest) |
 | plaso | dfir-tool-plaso | supertimeline via log2timeline + psort; **no timeout**, auto in ingest (flag) |
 | thor-lite | dfir-tool-thor-lite | THOR / THOR Lite YARA/Sigma/IOC scan with read-only license mount; label follows installed edition/config; automatic scoped ingest for applicable non-image evidence, optional agent tool; image mode extracts to ephemeral scratch and outputs only THOR results |
+| volatility3 | dfir-tool-volatility3 | Auto memory-image ingestion route (`.mem/.vmem/.lime/.dmp/.crash/.core/.hiber` plus memory-named/magic `.raw/.img/.bin`); runs scoped Volatility 3 profile: info/banners, pslist, pstree, psscan, cmdline, envars, netscan/sockstat, filescan/lsof/bash, dlllist/elfs, and code-injection focus: malfind (+ capped injected-region dumps), ldrmodules, hollowprocesses, suspicious_threads; JSONL outputs under `/output/vol_*.jsonl` normalized to `memory:*` timeline events and high-signal code-injection actions |
 | ocr | dfir-tool-ocr | Tesseract OCR (`eng+deu` default) for one image or scanned PDF artifact; LLM-decided optional tool; sequential pages, `ocr.txt`/`ocr.json` outputs, 2 CPU/2 GiB/900s/200-page defaults |
 | mysql-dump | dfir-tool-mysql-dump | Ephemeral MariaDB/MySQL import of plain `.sql` dumps; schema/table listing or one read-only query; optional `persist=true` outputs reusable SQLite snapshot; Unix socket only, no network, scratch cleaned |
 | pg-dump | dfir-tool-pg-dump | Ephemeral PostgreSQL import of plain `.sql` or `PGDMP` custom dumps; schema/table listing or one read-only query; optional `persist=true` outputs reusable SQLite snapshot; Unix socket only, no network, scratch cleaned |
