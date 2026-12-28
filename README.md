@@ -117,18 +117,18 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | Flag | Default | Meaning |
 |---|---|---|
 | `DFIR_LLM_MODEL` | `qwen3.8-flash` | Main agent loop model |
-| `DFIR_LLM_SUMMARY_MODEL` | `qwen3.8-max` | Final case summary model |
+| `DFIR_LLM_SUMMARY_MODEL` | `qwen3.8-flash` | Final case summary model (defaults to `DFIR_LLM_MODEL`) |
 | `DFIR_LLM_BASE_URL` | `https://opencode.ai/inference/go/openai/v1` | OpenAI-compatible endpoint (later vLLM/Spark) |
 | `DFIR_LLM_MAX_STEPS` | `45` | Default case LLM analysis step budget; overridable per case at creation |
 | `DFIR_LLM_IDLE_TIMEOUT` | `90` | Retry an LLM request when no response/tokens arrive for this many seconds |
 | `DFIR_LLM_MAX_RETRIES` | `3` | Maximum attempts per LLM request on idle timeout/transient HTTP errors |
 | `DFIR_TOOL_SUMMARY_ENABLED` | `1` | One-line action/result summary per tool run |
-| `DFIR_TOOL_SUMMARY_MODEL` | `deepseek-v4.1-flash` | Model for tool result one-liners (cheap ZDR; switch via env) |
+| `DFIR_TOOL_SUMMARY_MODEL` | `qwen3.8-flash` | Model for tool result one-liners (defaults to `DFIR_LLM_MODEL`) |
 | `DFIR_SESSION_LLM_ENABLED` | `1` | LLM labels/summaries for sessions |
 | `DFIR_AUTO_ANALYZE` | `1` | Default state of the new-case auto-analysis checkbox; if checked, queue `analysis` after ingest succeeds |
 | `DFIR_KNOWLEDGE_AUTO_UPDATE_ON_NEW_CASE` | `1` | Queue a `knowledge_refresh` job when a new case is created |
 | `DFIR_KNOWLEDGE_REFRESH_MAX_AGE_HOURS` | `24` | Only re-download feeds older than this |
-| `DFIR_SESSION_LLM_MODEL` | `deepseek-v4.1-flash` | Model for session labels/summaries |
+| `DFIR_SESSION_LLM_MODEL` | `qwen3.8-flash` | Model for session labels/summaries (defaults to `DFIR_LLM_MODEL`) |
 | `DFIR_SESSION_GAP_MINUTES` | `30` | Idle gap used to split sessions |
 | `DFIR_DEFAULT_TIMELINE_VIEW` | `ai` | Default timeline view (`ai` or `all`) |
 | `DFIR_PLASO_INGEST` | `1` | Auto-run Plaso during ingest (no timeout; can take a long time) |
@@ -141,8 +141,8 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | `DFIR_DATA` | `platform/data` | Data directory (SQLite + cases + DuckDB timelines) |
 | `DFIR_PORT` | `8899` | Web UI port |
 
-Note: free-tier `deepseek-v4.1-flash-free` is rejected for custom clients on OpenCode Go; the default
-tool/session summary model is the cheap paid ZDR `deepseek-v4.1-flash` and can be changed via the flags above.
+All LLM paths default to `DFIR_LLM_MODEL` (`qwen3.8-flash`). The separate model flags remain optional
+environment overrides if a deployment wants a different model for summaries or narration later.
 
 ## Architecture / Layout
 ```
@@ -204,7 +204,7 @@ sees it automatically when the image exists.
   findings, then runs LLM label/summary/actions enrichment.
 - **Sessions**: grouped deterministically per `(user, host)` and split on idle gaps (`DFIR_SESSION_GAP_MINUTES`, default 30).
   Stored in DuckDB `sessions` with start/end/duration/event count/flags/source IPs/tools/sources. LLM enrichment produces
-  label, 1–2 sentence summary and structured `actions` bullets (`deepseek-v4.1-flash` by default; disable via flag).
+  label, 1–2 sentence summary and structured `actions` bullets (`qwen3.8-flash` by default; disable via flag).
   UI is a lazy-loaded card feed grouped by user (LLM label/summary, duration chip, host/time/IP/events/flags, key-action chips,
   View events link); filters hide filesystem-only (default) and flagged-only; search; Load more. Filesystem-only archive-mtime
   sessions are excluded from LLM enrichment.

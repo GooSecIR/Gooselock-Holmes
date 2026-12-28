@@ -1419,7 +1419,7 @@ def test_analysis_status_waits_for_sessions_and_survives_summary_error(monkeypat
     seen = []
 
     def fake_chat(case_id, messages, tools, model=None, max_tokens=8192):
-        if model == config.LLM_SUMMARY_MODEL:
+        if messages and "DFIR report writer" in str(messages[0].get("content", "")):
             raise RuntimeError("summary model unavailable")
         return {"choices": [{"message": {"role": "assistant", "content": "Draft analysis summary."}}]}
 
@@ -1506,10 +1506,11 @@ def test_analysis_delivers_live_injected_context_between_steps(monkeypatch):
     calls = []
 
     def fake_chat(case_id, messages, tools, model=None, max_tokens=8192):
-        calls.append((model, [dict(m) for m in messages]))
-        if model == config.LLM_SUMMARY_MODEL:
+        is_summary = bool(messages and "DFIR report writer" in str(messages[0].get("content", "")))
+        calls.append((model, [dict(m) for m in messages], is_summary))
+        if is_summary:
             return {"choices": [{"message": {"role": "assistant", "content": "Final summary."}}]}
-        agent_turns = [c for c in calls if c[0] != config.LLM_SUMMARY_MODEL]
+        agent_turns = [c for c in calls if not c[2]]
         if len(agent_turns) == 1:
             db.add_context_note(case_id, "The ZIP password is swordfish.")
             return {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
