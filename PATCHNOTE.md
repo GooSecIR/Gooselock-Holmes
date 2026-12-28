@@ -370,8 +370,8 @@ Live verification:
 
 - Added durable `jobs` concurrency for 3 job workers with atomic `claim_job()` (`BEGIN IMMEDIATE` + conditional update), per-job worker ID/heartbeat/lease, stale-lease reaping, and per-case writer serialization.
 - Added `runs` as the Docker tool queue (`queued → running → done/error/timeout`) with a dedicated single `app/tool_worker.py` process:
-  - **light lane:** `knowledge`, `cve-research`, `cyberchef`, `db-reader`, `dissect`;
-  - **normal/heavy lane:** all other container tools, at most one normal/heavy container at a time;
+  - **light lane:** `knowledge`, `cve-research`, `cyberchef`, `db-reader`, `dissect`, plus optimistic first attempts for `duckdb` and `pandas`;
+  - **normal lane:** all other container tools, at most one normal container at a time (renamed from “normal/heavy”); `duckdb` and `pandas` start optimistically in the light lane with a 1 GiB reservation/limit and, on OOM/SIGKILL (exit 137), are cleaned up and requeued once in the normal lane at full manifest memory without restarting the job;
   - global memory reservation budget (default `DFIR_TOOL_MEMORY_BUDGET_MB=4096`) permits light containers to run alongside a normal tool when they fit; `dissect` (2 GiB) therefore waits if a 3 GiB tool is running, while `knowledge` (512 MiB) may proceed.
 - `runner.run_tool()` now validates and submits a `runs` row, then waits for the tool worker (`DFIR_TOOL_INLINE=1` is test-only synchronous execution). Container labels include `dfir.job` for job-level cleanup.
 - Same-case writer jobs (`ingest`, `analysis`, `action_build`, `session_build`, `action_narrate`) serialize. `chat_turn` can run read-only alongside analysis; its Docker `run_tool` call fails fast with “case busy; use existing evidence” while a same-case writer is active. Different cases run concurrently.
@@ -379,5 +379,5 @@ Live verification:
 - Added a cross-process LLM gate in `app/llm.py` using file-lock slots under `data/locks/` (default `DFIR_MAX_LLM_CONCURRENCY=3`); every LLM path (analysis/chat/summary/sessions/narrator/tool summaries) shares it, permits are released during retry backoff, and tool summaries use a short wait with deterministic fallback. Action narrator default workers reduced to 2 to leave capacity for interactive chat.
 - `start.sh` now initializes/migrates/reconciles once, starts `DFIR_JOB_WORKERS` (default 3) job workers, one tool worker, and the web app.
 - Added tests for atomic/unique job claims, case-writer exclusion and concurrent chat read-only admission, light/normal lane memory budgeting, parallel light-call ordering while heavy calls wait, and global LLM concurrency/timeout behavior.
-- Verification: `48 passed` in `tests/test_platform.py`; live stack restarted with 3 job workers + 1 tool worker; `/queue` returned 200.
+- Verification: `50 passed` in `tests/test_platform.py`; live stack restarted with 3 job workers + 1 tool worker; `/queue` returned 200.
 - Rebuilt `/queue` as a live execution dashboard: job-worker occupancy, tool worker memory usage and light/normal lane state, actual `runs` queue with per-call lane/memory/wait reason, shared LLM gate usage, queued-job wait reasons, planned forecast, and collapsible tool/job history. Running job cards distinguish an active tool from a queued tool wait: they show `waiting for tool slot`, the queued tool/run ID, lane, memory, elapsed wait and scheduler reason instead of the generic “agent working” text.

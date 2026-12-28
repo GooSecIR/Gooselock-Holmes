@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS runs (
     memory_mb INTEGER NOT NULL DEFAULT 0,
     scope_path TEXT,
     result_json TEXT,
-    worker_id TEXT
+    worker_id TEXT,
+    resource_retry INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS run_outputs (
@@ -225,6 +226,7 @@ def _init_db_unlocked():
             ("scope_path", "TEXT"),
             ("result_json", "TEXT"),
             ("worker_id", "TEXT"),
+            ("resource_retry", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in run_cols:
                 conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")

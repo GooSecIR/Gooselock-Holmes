@@ -130,6 +130,7 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | `DFIR_MAX_LLM_CONCURRENCY` | `3` | Global cross-process limit on simultaneous in-flight LLM HTTP requests |
 | `DFIR_ACTION_NARRATOR_WORKERS` | `2` | Parallel narrator LLM batches per narration job (shares the global LLM gate) |
 | `DFIR_TOOL_MEMORY_BUDGET_MB` | `4096` | Global memory reservation budget for concurrent Docker tool lanes |
+| `DFIR_OPTIMISTIC_TOOL_MEMORY_MB` | `1024` | Initial light-lane reservation for `duckdb`/`pandas`; OOM/SIGKILL retries once in the normal lane |
 | `DFIR_LIGHT_TOOL_CONCURRENCY` | `4` | Max parallel local read-only tool calls within one agent turn |
 | `DFIR_TOOL_SUMMARY_ENABLED` | `1` | One-line action/result summary per tool run |
 | `DFIR_TOOL_SUMMARY_MODEL` | `qwen3.8-flash` | Model for tool result one-liners (defaults to `DFIR_LLM_MODEL`) |
@@ -154,14 +155,16 @@ All LLM paths default to `DFIR_LLM_MODEL` (`qwen3.8-flash`). The separate model 
 environment overrides if a deployment wants a different model for summaries or narration later.
 
 Concurrency model: durable `jobs` run on parallel job workers; jobs enqueue Docker tool calls in the
-`runs` table for a single tool-worker process with separate **light** and **normal/heavy** lanes. Light
+`runs` table for a single tool-worker process with separate **light** and **normal** lanes. Light
 container tools are `knowledge`, `cve-research`, `cyberchef`, `db-reader`, and `dissect`; everything else
-is normal/heavy. One normal/heavy container runs at a time; a light container may run alongside it when
-both fit in `DFIR_TOOL_MEMORY_BUDGET_MB` (~4 GiB default; total 2–3 GiB per heavy tool). Local read-only
+is normal. One normal container runs at a time; a light container may run alongside it when
+both fit in `DFIR_TOOL_MEMORY_BUDGET_MB` (~4 GiB default; total 2–3 GiB per normal tool). Local read-only
 tools (`sql_query`, `list_evidence`, `read_artifact`, `read_run_log`) run directly in the job and can run
-in parallel within one LLM turn. Same-case writer jobs serialize; `chat_turn` remains read-only while
+in parallel within one LLM turn. `duckdb` and `pandas` optimistically start in the light lane with a
+1 GiB reservation/Docker limit; if the container is OOM-killed (or exits 137), the same run is cleared and
+requeued once in the normal lane at its full manifest memory (2 GiB), without restarting the job. Same-case writer jobs serialize; `chat_turn` remains read-only while
 analysis runs and fails its Docker tool call fast with "case busy" if it would mutate an actively-written
-case. The tool executor also keeps one heavy container at a time on this host. Test runs use
+case. The tool executor keeps one normal container at a time on this host. Test runs use
 `DFIR_TOOL_INLINE=1` only to execute tools synchronously without a separate tool-worker process.
 
 ## Architecture / Layout

@@ -890,10 +890,10 @@ def _queue_context():
     history_runs = db.query(run_sql + "WHERE r.status IN ('done','error','timeout') ORDER BY r.id DESC LIMIT 30")
     for r in running_runs:
         r["elapsed"] = _elapsed_str(r.get("started_at"))
-        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal / heavy"
+        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal"
     for r in history_runs:
         r["duration_label"] = _duration_between(r.get("started_at"), r.get("ended_at"))
-        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal / heavy"
+        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal"
     budget_mb = max(1, int(getattr(config, "TOOL_MEMORY_BUDGET_MB", 4096) or 4096))
     used_memory_mb = sum(int(r.get("memory_mb") or 0) for r in running_runs)
     free_memory_mb = max(0, budget_mb - used_memory_mb)
@@ -901,7 +901,7 @@ def _queue_context():
     normal_running = next((r for r in running_runs if r.get("resource_class") != "light"), None)
     for r in queued_runs:
         cls = r.get("resource_class") or "normal"
-        r["lane_label"] = "Light" if cls == "light" else "Normal / heavy"
+        r["lane_label"] = "Light" if cls == "light" else "Normal"
         r["queued_elapsed"] = _elapsed_str(r.get("queued_at") or r.get("started_at"))
         same_lane = light_running if cls == "light" else normal_running
         parent_type = r.get("job_type") or ""

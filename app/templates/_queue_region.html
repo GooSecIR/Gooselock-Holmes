@@ -40,7 +40,7 @@
     {% if j.current_run %}
       <div>
         Current tool: <strong class="mono">{{ j.current_run.tool }}</strong>
-        <span class="badge {{ 'light' if j.current_run.resource_class == 'light' else 'normal' }}">{{ 'light' if j.current_run.resource_class == 'light' else 'normal / heavy' }}</span>
+        <span class="badge {{ 'light' if j.current_run.resource_class == 'light' else 'normal' }}">{{ 'light' if j.current_run.resource_class == 'light' else 'normal' }}</span>
         <span class="muted">({{ j.current_run.origin }})</span>
         · run <a href="/runs/{{ j.current_run.id }}">#{{ j.current_run.id }}</a>
         · started {{ j.current_run.started_at }} · elapsed {{ j.current_run_elapsed }}
@@ -76,7 +76,7 @@
 <div class="empty">No job is running right now.</div>
 {% endif %}
 
-<h2>Tool execution queue <span class="queue-h2-note">1 light + 1 normal/heavy lane · memory budget {{ tool_memory.budget }} MiB</span></h2>
+<h2>Tool execution queue <span class="queue-h2-note">1 light + 1 normal lane · memory budget {{ tool_memory.budget }} MiB</span></h2>
 <div class="queue-lanes">
   <div class="card queue-lane-card">
     <div class="queue-summary-head">
@@ -98,7 +98,7 @@
   </div>
   <div class="card queue-lane-card">
     <div class="queue-summary-head">
-      <span><span class="badge normal">normal / heavy lane</span> <span class="small muted">everything else · one container at a time</span></span>
+      <span><span class="badge normal">normal lane</span> <span class="small muted">everything else · one container at a time</span></span>
       <span class="badge {{ 'running' if normal_running else 'ready' }}">{{ 'running' if normal_running else 'idle' }}</span>
     </div>
     {% if normal_running %}
@@ -111,7 +111,7 @@
         {% if normal_running.action_summary %}<div class="small muted">{{ normal_running.action_summary }}</div>{% endif %}
       </div>
     {% else %}
-      <div class="small muted">Lane idle. {{ normal_queued_count }} normal/heavy tool call{{ "" if normal_queued_count == 1 else "s" }} queued.</div>
+      <div class="small muted">Lane idle. {{ normal_queued_count }} normal tool call{{ "" if normal_queued_count == 1 else "s" }} queued.</div>
     {% endif %}
   </div>
 </div>

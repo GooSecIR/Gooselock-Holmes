@@ -2039,5 +2039,38 @@ def test_queue_page_shows_waiting_tool_for_running_chat_job():
     page = TestClient(app).get("/queue").text
     assert "waiting for tool slot" in page
     assert "duckdb" in page and f"#{rid}" in page and f"#{busy_rid}" in page
-    assert f"waiting for normal / heavy lane (run #{busy_rid} running)" in page
+    assert f"waiting for normal lane (run #{busy_rid} running)" in page
     assert "Agent working (LLM / waiting for its tool call)" not in page
+
+
+def test_optimistic_light_tools_requeue_once_on_oom():
+    cid, dz_id = db.create_case("Optimistic tools", "test")
+    assert runner.submission_resources("duckdb", {"memory_mb": 2048, "resource_class": "normal"}) == (
+        "light", min(2048, config.OPTIMISTIC_TOOL_MEMORY_MB)
+    )
+    assert runner.submission_resources("pandas", {"memory_mb": 2048, "resource_class": "normal"}) == (
+        "light", min(2048, config.OPTIMISTIC_TOOL_MEMORY_MB)
+    )
+    assert runner.submission_resources("plaso", {"memory_mb": 3072, "resource_class": "normal"}) == (
+        "normal", 3072
+    )
+    rid = db.execute(
+        "INSERT INTO runs(case_id,dropzone_id,origin,tool,params_json,inputs_json,status,started_at,"
+        "queued_at,resource_class,memory_mb) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (cid, dz_id, "agent", "duckdb", "{}", "[]", "queued", db.now(), db.now(), "light", 1024),
+    )
+    row = db.one("SELECT * FROM runs WHERE id=?", (rid,))
+    assert runner._requeue_optimistic_light(rid, "duckdb", row, {"memory_mb": 2048, "dz_dir": config.CASES / cid}, True, 137)
+    row = db.one("SELECT * FROM runs WHERE id=?", (rid,))
+    assert row["status"] == "queued" and row["resource_class"] == "normal"
+    assert row["memory_mb"] == 2048 and row["resource_retry"] == 1
+    assert row["result_json"] is None and "OOM" in row["error"]
+    assert not runner._requeue_optimistic_light(rid, "duckdb", row, {"memory_mb": 2048}, True, 137)
+    # Plain tool errors do not requeue.
+    rid2 = db.execute(
+        "INSERT INTO runs(case_id,dropzone_id,origin,tool,params_json,inputs_json,status,started_at,"
+        "queued_at,resource_class,memory_mb) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (cid, dz_id, "agent", "pandas", "{}", "[]", "queued", db.now(), db.now(), "light", 1024),
+    )
+    row2 = db.one("SELECT * FROM runs WHERE id=?", (rid2,))
+    assert not runner._requeue_optimistic_light(rid2, "pandas", row2, {"memory_mb": 2048}, False, 1)
