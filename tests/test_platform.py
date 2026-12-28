@@ -1837,3 +1837,179 @@ def test_fragment_hashes_banner_and_gentle_refresh_markup():
     assert "captureActionExpansion" in actions_tpl and "dfirPageScroll" in actions_tpl
     tables = (Path(__file__).resolve().parents[1] / "app/static/tables.js").read_text()
     assert "opts.resetPage === false" in tables
+
+
+def test_job_claim_atomic_and_case_writer_rules():
+    c1, d1 = db.create_case("Claim A", "test")
+    c2, d2 = db.create_case("Claim B", "test")
+    j_ing = db.enqueue_job(c1, d1, "ingest")
+    j_analysis = db.enqueue_job(c1, d1, "analysis")
+    j_chat = db.enqueue_job(c1, d1, "chat_turn")
+    j_other = db.enqueue_job(c2, d2, "ingest")
+
+    a = db.claim_job("worker-a", 90)
+    assert a["id"] == j_ing and a["status"] == "running"
+    # Next same-case writer is blocked, but read-only chat is allowed.
+    b = db.claim_job("worker-b", 90)
+    assert b["id"] == j_chat and b["status"] == "running"
+    # Other case's writer is eligible.
+    c = db.claim_job("worker-c", 90)
+    assert c["id"] == j_other and c["status"] == "running"
+    # Remaining analysis is still blocked by the case writer.
+    assert db.claim_job("worker-d", 90) is None
+    db.finish_job(j_ing, "worker-a", "done")
+    d = db.claim_job("worker-d", 90)
+    assert d["id"] == j_analysis
+
+    # Concurrent claimers never receive the same job.
+    db.execute("DELETE FROM jobs")
+    ids = []
+    for i in range(6):
+        cid, dz = db.create_case(f"Concurrent {i}", "test")
+        ids.append(db.enqueue_job(cid, dz, "ingest"))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        claimed = list(ex.map(lambda i: db.claim_job(f"w-{i}", 90), range(6)))
+    got = [j["id"] for j in claimed if j]
+    assert sorted(got) == sorted(ids)
+
+
+def test_tool_worker_light_and_normal_lanes_share_memory_budget():
+    from app import tool_worker
+    assert {t for t in ("knowledge", "cve-research", "cyberchef", "db-reader", "dissect")
+            if runner.tool_resource_class(t) == "light"} == {
+                "knowledge", "cve-research", "cyberchef", "db-reader", "dissect"
+            }
+    assert runner.tool_resource_class("dissect-bundle") == "normal"
+    assert runner.tool_resource_class("ripgrep") == "normal"
+    cid, dz_id = db.create_case("Tool lanes", "test")
+
+    def add_run(tool, cls, mem):
+        return db.execute(
+            "INSERT INTO runs(case_id,dropzone_id,origin,tool,params_json,inputs_json,status,started_at,"
+            "queued_at,resource_class,memory_mb) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (cid, dz_id, "agent", tool, "{}", "[]", "queued", db.now(), db.now(), cls, mem),
+        )
+
+    dissect_id = add_run("dissect", "light", 2048)
+    knowledge_id = add_run("knowledge", "light", 512)
+    normal_id = add_run("thor-lite", "normal", 3072)
+    budget = tool_worker.MemoryBudget(4096)
+
+    normal = tool_worker._claim_lane_run("normal", budget, "test-normal")
+    assert normal["id"] == normal_id
+    # Only 1024 MiB remains: dissect (2 GiB) is skipped, knowledge (512 MiB) fits.
+    light = tool_worker._claim_lane_run("light", budget, "test-light")
+    assert light["id"] == knowledge_id
+    assert tool_worker._claim_lane_run("light", budget, "test-light") is None
+    budget.release(normal_id)
+    # Normal slot freed: dissect (2 GiB) now fits alongside knowledge (512 MiB).
+    light2 = tool_worker._claim_lane_run("light", budget, "test-light")
+    assert light2["id"] == dissect_id
+
+
+def test_light_tool_batch_runs_parallel_with_heavy_and_preserves_order(monkeypatch):
+    cid, dz_id = db.create_case("Light batch", "test")
+    dz = db.get_dropzone(dz_id)
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    state = {"active": 0, "max": 0}
+    lock = threading.Lock()
+    light_done = threading.Event()
+
+    def fake_execute(fn, args):
+        with lock:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+        try:
+            if fn in runner.LOCAL_LIGHT_TOOLS:
+                time.sleep(0.15)
+                light_done.set()
+            return {"fn": fn, "args": args, "ok": True}
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr(config, "TOOL_INLINE", False)
+    monkeypatch.setattr(runner, "submit_tool",
+                        lambda *a, **k: 4242)
+    monkeypatch.setattr(runner, "wait_tool",
+                        lambda run_id, **k: (light_done.wait(2.0), {"run_id": run_id, "tool": "thor-lite", "status": "done"})[1])
+
+    calls = [
+        {"tool_call_id": "h", "name": "run_tool", "args": {"tool": "thor-lite"}},
+        {"tool_call_id": "q1", "name": "sql_query", "args": {"sql": "SELECT 1"}},
+        {"tool_call_id": "q2", "name": "list_evidence", "args": {}},
+        {"tool_call_id": "w", "name": "add_finding", "args": {"title": "x"}},
+    ]
+    results = agent.execute_tool_call_batch(cid, dz, calls, execute_fn=fake_execute, max_light=2)
+    assert [r["status"] for r in results] == ["done", "done", "done", "done"]
+    assert results[0]["result"]["run_id"] == 4242
+    assert results[1]["result"]["fn"] == "sql_query"
+    assert results[2]["result"]["fn"] == "list_evidence"
+    assert results[3]["result"]["fn"] == "add_finding"
+    assert state["max"] >= 2, state
+
+
+def test_llm_concurrency_gate_limits_inflight_requests(monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from app import llm
+
+    monkeypatch.setattr(config, "MAX_LLM_CONCURRENCY", 2)
+    monkeypatch.setattr(config, "LLM_CONCURRENCY_WAIT", 5)
+
+    class Resp:
+        status_code = 200
+        text = "{}"
+        def json(self):
+            return {"choices": [{"message": {"role": "assistant", "content": "OK"}}]}
+
+    lock = threading.Lock()
+    state = {"active": 0, "max": 0}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+        def __enter__(self):
+            with lock:
+                state["active"] += 1
+                state["max"] = max(state["max"], state["active"])
+            return self
+        def __exit__(self, *a):
+            with lock:
+                state["active"] -= 1
+        def post(self, *a, **k):
+            time.sleep(0.12)
+            return Resp()
+
+    monkeypatch.setattr(llm.httpx, "Client", FakeClient)
+
+    def call(i):
+        return llm.chat("000001", [{"role": "user", "content": "hi"}], model=config.LLM_MODEL,
+                        retries=1, timeout=5, gate_wait=5)
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        out = list(ex.map(call, range(5)))
+    assert all(o["choices"] for o in out)
+    assert state["max"] == 2, state
+
+    # Gate waits are bounded when all slots are held.
+    monkeypatch.setattr(config, "MAX_LLM_CONCURRENCY", 1)
+    held = threading.Event()
+    release = threading.Event()
+    def hold():
+        with llm.llm_permit("000001"):
+            held.set()
+            release.wait(2)
+    t = threading.Thread(target=hold)
+    t.start()
+    held.wait(2)
+    with pytest.raises(RuntimeError):
+        llm.chat("000001", [{"role": "user", "content": "hi"}], model=config.LLM_MODEL,
+                 retries=1, timeout=2, gate_wait=0.2)
+    release.set()
+    t.join(2)

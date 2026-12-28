@@ -11,13 +11,15 @@ can investigate follow-up questions such as “are there signs of data exfil?”
 
 ```bash
 cd /mnt/vm/forensics/platform
-./start.sh                     # starts worker + web UI on http://127.0.0.1:8899
+./start.sh                     # starts 3 job workers + tool worker + web UI on http://127.0.0.1:8899
 ```
 
 Or separately:
 ```bash
 export PYTHONPATH=$PWD
-../.venv/bin/python -m app.worker
+../.venv/bin/python -m app.worker --init-only
+../.venv/bin/python -m app.worker --worker-id job-manual-1
+../.venv/bin/python -m app.tool_worker
 ../.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8899
 ```
 
@@ -28,7 +30,7 @@ PYTHONPATH=$PWD ../.venv/bin/pytest -q tests/test_platform.py
 
 ## Docker container UI
 
-Run the UI + background worker as a single container. The app delegates forensic tool runs to the host Docker daemon, so you must mount:
+Run the UI + 3 job workers + 1 tool worker as a single container. The app delegates forensic tool runs to the host Docker daemon, so you must mount:
 
 - `/var/run/docker.sock`
 - the project/workspace host path at the **same absolute path** inside the UI container
@@ -122,6 +124,13 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | `DFIR_LLM_MAX_STEPS` | `45` | Default case LLM analysis step budget; overridable per case at creation |
 | `DFIR_LLM_IDLE_TIMEOUT` | `90` | Retry an LLM request when no response/tokens arrive for this many seconds |
 | `DFIR_LLM_MAX_RETRIES` | `3` | Maximum attempts per LLM request on idle timeout/transient HTTP errors |
+| `DFIR_JOB_WORKERS` | `3` | Number of parallel durable workflow/job workers started by `start.sh` |
+| `DFIR_JOB_LEASE_SECONDS` | `90` | Job worker lease; stale jobs are recovered only after lease expiry |
+| `DFIR_JOB_HEARTBEAT_SECONDS` | `10` | How often an active job worker renews its lease |
+| `DFIR_MAX_LLM_CONCURRENCY` | `3` | Global cross-process limit on simultaneous in-flight LLM HTTP requests |
+| `DFIR_ACTION_NARRATOR_WORKERS` | `2` | Parallel narrator LLM batches per narration job (shares the global LLM gate) |
+| `DFIR_TOOL_MEMORY_BUDGET_MB` | `4096` | Global memory reservation budget for concurrent Docker tool lanes |
+| `DFIR_LIGHT_TOOL_CONCURRENCY` | `4` | Max parallel local read-only tool calls within one agent turn |
 | `DFIR_TOOL_SUMMARY_ENABLED` | `1` | One-line action/result summary per tool run |
 | `DFIR_TOOL_SUMMARY_MODEL` | `qwen3.8-flash` | Model for tool result one-liners (defaults to `DFIR_LLM_MODEL`) |
 | `DFIR_SESSION_LLM_ENABLED` | `1` | LLM labels/summaries for sessions |
@@ -144,6 +153,17 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 All LLM paths default to `DFIR_LLM_MODEL` (`qwen3.8-flash`). The separate model flags remain optional
 environment overrides if a deployment wants a different model for summaries or narration later.
 
+Concurrency model: durable `jobs` run on parallel job workers; jobs enqueue Docker tool calls in the
+`runs` table for a single tool-worker process with separate **light** and **normal/heavy** lanes. Light
+container tools are `knowledge`, `cve-research`, `cyberchef`, `db-reader`, and `dissect`; everything else
+is normal/heavy. One normal/heavy container runs at a time; a light container may run alongside it when
+both fit in `DFIR_TOOL_MEMORY_BUDGET_MB` (~4 GiB default; total 2–3 GiB per heavy tool). Local read-only
+tools (`sql_query`, `list_evidence`, `read_artifact`, `read_run_log`) run directly in the job and can run
+in parallel within one LLM turn. Same-case writer jobs serialize; `chat_turn` remains read-only while
+analysis runs and fails its Docker tool call fast with "case busy" if it would mutate an actively-written
+case. The tool executor also keeps one heavy container at a time on this host. Test runs use
+`DFIR_TOOL_INLINE=1` only to execute tools synchronously without a separate tool-worker process.
+
 ## Architecture / Layout
 ```
 platform/
@@ -157,7 +177,8 @@ platform/
     timeline.py   per-case DuckDB events (incl. src_ip), filters, read-only SQL, flagged_map, sessions + LLM enrichment
     agent.py      LLM loop + tools; findings-aware summary; sessions rebuild at end
     llm.py        OpenAI-compatible client (OpenCode Go headers, retries)
-    worker.py     SQLite queue worker (ingest/analysis)
+    worker.py     Parallel SQLite job worker (atomic claim, heartbeat, case writer rules)
+    tool_worker.py Tool executor with light/normal lanes and memory budget
     templates/, static/
   tools/<tool>/   Dockerfile + manifest.json (+ scripts); shared eztools, dissect, knowledge images etc.
   tools/knowledge/  build_db.py + data/knowledge.db + README (offline KEV/ATT&CK/NVD build)

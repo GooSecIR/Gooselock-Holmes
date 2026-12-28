@@ -364,3 +364,19 @@ Live verification:
 - `app/static/handoff` remains ignored and absent; the handover zip is not publicly served.
 - Full filesystem extraction remains intentionally non-persistent and only inside the optional THOR image wrapper; it requires enough host scratch disk for the image during the run.
 - Test coverage is focused unit/mocked-flow; full live evidence validation was performed manually on case `000001`.
+
+
+## 12. Simplified parallel execution model
+
+- Added durable `jobs` concurrency for 3 job workers with atomic `claim_job()` (`BEGIN IMMEDIATE` + conditional update), per-job worker ID/heartbeat/lease, stale-lease reaping, and per-case writer serialization.
+- Added `runs` as the Docker tool queue (`queued → running → done/error/timeout`) with a dedicated single `app/tool_worker.py` process:
+  - **light lane:** `knowledge`, `cve-research`, `cyberchef`, `db-reader`, `dissect`;
+  - **normal/heavy lane:** all other container tools, at most one normal/heavy container at a time;
+  - global memory reservation budget (default `DFIR_TOOL_MEMORY_BUDGET_MB=4096`) permits light containers to run alongside a normal tool when they fit; `dissect` (2 GiB) therefore waits if a 3 GiB tool is running, while `knowledge` (512 MiB) may proceed.
+- `runner.run_tool()` now validates and submits a `runs` row, then waits for the tool worker (`DFIR_TOOL_INLINE=1` is test-only synchronous execution). Container labels include `dfir.job` for job-level cleanup.
+- Same-case writer jobs (`ingest`, `analysis`, `action_build`, `session_build`, `action_narrate`) serialize. `chat_turn` can run read-only alongside analysis; its Docker `run_tool` call fails fast with “case busy; use existing evidence” while a same-case writer is active. Different cases run concurrently.
+- Added parallel local light-tool dispatch for one LLM turn in analysis/chat: `sql_query`, `list_evidence`, `read_artifact`, `read_run_log` run in a thread pool; heavy `run_tool` calls submit to the tool queue and light work continues while they wait; writes remain serialized; results preserve original tool-call order. Chat trace rows are created in call order and updated after completion.
+- Added a cross-process LLM gate in `app/llm.py` using file-lock slots under `data/locks/` (default `DFIR_MAX_LLM_CONCURRENCY=3`); every LLM path (analysis/chat/summary/sessions/narrator/tool summaries) shares it, permits are released during retry backoff, and tool summaries use a short wait with deterministic fallback. Action narrator default workers reduced to 2 to leave capacity for interactive chat.
+- `start.sh` now initializes/migrates/reconciles once, starts `DFIR_JOB_WORKERS` (default 3) job workers, one tool worker, and the web app.
+- Added tests for atomic/unique job claims, case-writer exclusion and concurrent chat read-only admission, light/normal lane memory budgeting, parallel light-call ordering while heavy calls wait, and global LLM concurrency/timeout behavior.
+- Verification: `48 passed` in `tests/test_platform.py`; live stack restarted with 3 job workers + 1 tool worker; `/queue` returned 200.

@@ -4,7 +4,6 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -19,7 +18,8 @@ class RunnerError(Exception):
     pass
 
 
-_SEM = threading.Semaphore(max(1, config.MAX_TOOL_CONCURRENCY))
+LIGHT_TOOL_NAMES = frozenset({"knowledge", "cve-research", "cyberchef", "db-reader", "dissect"})
+LOCAL_LIGHT_TOOLS = frozenset({"list_evidence", "sql_query", "read_artifact", "read_run_log"})
 _CLIENT = None
 _AVAIL_CACHE = {}
 _MANIFEST_CACHE = {}
@@ -227,7 +227,31 @@ def _resolve_scope(dz_dir, manifest, tool, case_id, dropzone_id, inputs, evidenc
     return scope_host, evidence_id, None
 
 
-def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None, dropzone_id=None, evidence_id=None, scope_path=None):
+def tool_resource_class(tool):
+    return "light" if tool in LIGHT_TOOL_NAMES else "normal"
+
+
+def is_light_tool(tool):
+    return tool in LIGHT_TOOL_NAMES
+
+
+def _memory_mb(value):
+    s = str(value or "").strip().lower()
+    if not s:
+        return 0
+    try:
+        if s.endswith("g"):
+            return int(float(s[:-1]) * 1024)
+        if s.endswith("m"):
+            return int(float(s[:-1]))
+        if s.endswith("k"):
+            return max(1, int(float(s[:-1]) / 1024))
+        return int(float(s))
+    except Exception:
+        return 0
+
+
+def _prepare_tool_call(tool, params, input_artifact_ids, case_id, dropzone_id, evidence_id, scope_path):
     manifest = load_manifest(tool)
     if not manifest:
         raise RunnerError(f"Unknown tool: {tool}")
@@ -269,10 +293,6 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
     input_artifacts_env = []
     if mount_evidence and scope_host is not None:
         scope_is_dir = scope_host.is_dir()
-        if scope_is_dir:
-            scope_rel = scope_host.relative_to(dz_dir.resolve())
-        else:
-            scope_rel = None
         for art in inputs:
             full = (dz_dir / art["path"]).resolve()
             if not _is_under(full, dz_dir.resolve()):
@@ -308,10 +328,7 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
 
     p = _validate_params(manifest, params)
     fmt = {k: v for k, v in p.items()}
-    if container_inputs:
-        fmt["input"] = container_inputs[0]
-    else:
-        fmt["input"] = default_input or "/dz"
+    fmt["input"] = container_inputs[0] if container_inputs else (default_input or "/dz")
     fmt["inputs"] = container_inputs
     args = []
     try:
@@ -323,84 +340,157 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
     except KeyError as exc:
         raise RunnerError(f"Missing parameter referenced in manifest args: {exc}")
 
+    return {
+        "manifest": manifest, "image": image, "inputs": inputs,
+        "input_artifact_ids": input_artifact_ids,
+        "case_id": case_id, "dropzone_id": dropzone_id, "dz": dz,
+        "dz_dir": dz_dir, "mount_evidence": mount_evidence,
+        "scope_host": scope_host, "evidence_id": evidence_id,
+        "container_inputs": container_inputs, "input_artifacts_env": input_artifacts_env,
+        "p": p, "args": args, "memory": manifest.get("memory", config.DEFAULT_MEMORY),
+        "memory_mb": _memory_mb(manifest.get("memory", config.DEFAULT_MEMORY)),
+        "resource_class": tool_resource_class(tool),
+    }
+
+
+def submit_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None, dropzone_id=None, evidence_id=None, scope_path=None):
+    prepared = _prepare_tool_call(
+        tool, params, input_artifact_ids, case_id, dropzone_id, evidence_id, scope_path
+    )
     ts = db.now()
     run_id = db.execute(
-        "INSERT INTO runs(case_id,dropzone_id,evidence_id,origin,job_id,tool,params_json,inputs_json,status,started_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (case_id, dropzone_id, evidence_id, origin, jobctx.get_current_job_id(), tool,
-         json.dumps(p, default=str), json.dumps(input_artifact_ids), "running", ts),
+        "INSERT INTO runs(case_id,dropzone_id,evidence_id,origin,job_id,tool,params_json,inputs_json,"
+        "status,started_at,queued_at,resource_class,memory_mb,scope_path) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            prepared["case_id"], prepared["dropzone_id"], prepared["evidence_id"], origin,
+            jobctx.get_current_job_id(), tool, json.dumps(prepared["p"], default=str),
+            json.dumps(prepared["input_artifact_ids"]), "queued", ts, ts,
+            prepared["resource_class"], prepared["memory_mb"],
+            str(scope_path) if scope_path is not None else None,
+        ),
     )
-    run_out = dz_dir / "output" / f"run_{run_id}"
-    run_out.mkdir(parents=True, exist_ok=True)
+    return run_id
 
-    volumes = {
-        str(run_out): {"bind": "/output", "mode": "rw"},
+
+def _error_result(run_id, tool, case_id, error, evidence_id=None, action_summary=None):
+    msg = str(error or "Tool run failed")[:2000]
+    result = {
+        "run_id": run_id, "tool": tool, "status": "error", "exit_code": None,
+        "error": msg, "duration_s": 0, "action_summary": action_summary or f"{tool} failed",
+        "result_summary": f"Failed (error): {_short(msg, 180)}", "evidence_id": evidence_id,
+        "outputs": [], "stdout_tail": "", "log_path": "",
     }
-    if mount_evidence:
-        if scope_host is None:
-            volumes[str(dz_dir)] = {"bind": "/dz", "mode": "ro"}
-        elif scope_host.is_dir():
-            volumes[str(scope_host)] = {"bind": "/dz", "mode": "ro"}
-        else:
-            volumes[str(scope_host)] = {"bind": "/dz/" + scope_host.name, "mode": "ro"}
-    for sec in manifest.get("secrets", []):
-        host = Path(sec["path"])
-        if not host.is_absolute():
-            host = config.ROOT / host
-        if not host.exists():
-            db.execute("UPDATE runs SET status='error', error=?, ended_at=? WHERE id=?", (f"Secret file missing: {host}", db.now(), run_id))
-            raise RunnerError(f"Secret file missing: {host}")
-        volumes[str(host)] = {"bind": sec["target"], "mode": "ro"}
+    db.execute(
+        "UPDATE runs SET status='error', error=?, ended_at=?, duration_s=0, "
+        "action_summary=?, result_summary=?, result_json=? WHERE id=?",
+        (msg, db.now(), result["action_summary"], result["result_summary"],
+         json.dumps(result, default=str), run_id),
+    )
+    return result
 
-    if tool == "knowledge":
-        config.KNOWLEDGE_DIR.mkdir(parents=True, exist_ok=True)
-        volumes[str(config.KNOWLEDGE_DIR)] = {"bind": "/knowledge", "mode": "ro"}
 
-    scratch_dir = None
-    if manifest.get("scratch"):
-        scratch_dir = run_out / "_scratch"
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        volumes[str(scratch_dir)] = {"bind": "/scratch", "mode": "rw"}
+def execute_queued_run(run_id, worker_id="tool-worker"):
+    row = db.one("SELECT * FROM runs WHERE id=?", (int(run_id),))
+    if not row:
+        raise RunnerError(f"Tool run {run_id} not found")
+    tool = row.get("tool") or ""
+    case_id = row.get("case_id")
+    evidence_id = row.get("evidence_id")
+    if row.get("status") == "queued":
+        db.execute(
+            "UPDATE runs SET status='running', worker_id=?, started_at=? WHERE id=? AND status='queued'",
+            (str(worker_id), db.now(), int(run_id)),
+        )
+        row = db.one("SELECT * FROM runs WHERE id=?", (int(run_id),)) or row
+    elif row.get("status") != "running":
+        try:
+            parsed = json.loads(row.get("result_json") or "{}")
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
 
-    env = {
-        "HOME": "/tmp",
-        "TMPDIR": "/tmp",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "LANG": "C.UTF-8",
-        "TOOL_PARAMS_JSON": json.dumps(p, default=str),
-        "TOOL_INPUTS_JSON": json.dumps(container_inputs),
-        "TOOL_INPUT_ARTIFACTS_JSON": json.dumps(input_artifacts_env),
-    }
-    if tool == "knowledge":
-        env.update({
-            "KNOWLEDGE_DB": "/knowledge/knowledge.db",
-            "TZ": os.environ.get("TZ", "UTC"),
-        })
-    if tool == "thor-lite":
-        env.update({
-            "THOR_LABEL": getattr(config, "THOR_LABEL", "THOR Lite"),
-            "THOR_BIN": getattr(config, "THOR_BINARY", ""),
-        })
-    env.update({str(k): str(v) for k, v in (manifest.get("env") or {}).items()})
-
-    memory = manifest.get("memory", config.DEFAULT_MEMORY)
-    cpus = float(manifest.get("cpus", config.DEFAULT_CPUS))
-    timeout_raw = manifest.get("timeout", config.DEFAULT_TIMEOUT)
-    timeout = 0 if timeout_raw in (None, 0, "0", "") else int(timeout_raw)
-    tmpfs_size = manifest.get("tmpfs", "1g")
-    network_mode = "bridge" if manifest.get("network") == "bridge" else "none"
-    cpu_shares = manifest.get("cpu_shares")
-    blkio_weight = manifest.get("blkio_weight")
-    action_summary = _action_summary(tool, manifest, p, inputs)
-
-    exit_code = None
-    error = None
-    log_text = ""
-    status = "done"
-    t0 = time.time()
-    container = None
     try:
-        with _SEM:
+        if db.case_has_active_writer(case_id, exclude_job_id=row.get("job_id")):
+            return _error_result(run_id, tool, case_id, "Case is busy with an active writer job; use existing evidence", evidence_id)
+        params = json.loads(row.get("params_json") or "{}")
+        input_ids = json.loads(row.get("inputs_json") or "[]")
+        prepared = _prepare_tool_call(
+            tool, params, input_ids, case_id, row.get("dropzone_id"), evidence_id, row.get("scope_path")
+        )
+        manifest = prepared["manifest"]
+        image = prepared["image"]
+        inputs = prepared["inputs"]
+        dz_dir = prepared["dz_dir"]
+        evidence_id = prepared["evidence_id"]
+        mount_evidence = prepared["mount_evidence"]
+        scope_host = prepared["scope_host"]
+        input_artifacts_env = prepared["input_artifacts_env"]
+        container_inputs = prepared["container_inputs"]
+        p = prepared["p"]
+        args = prepared["args"]
+        case_id = prepared["case_id"]
+        if evidence_id != row.get("evidence_id"):
+            db.execute("UPDATE runs SET evidence_id=? WHERE id=?", (evidence_id, int(run_id)))
+
+        run_out = dz_dir / "output" / f"run_{run_id}"
+        run_out.mkdir(parents=True, exist_ok=True)
+        volumes = {str(run_out): {"bind": "/output", "mode": "rw"}}
+        if mount_evidence:
+            if scope_host is None:
+                volumes[str(dz_dir)] = {"bind": "/dz", "mode": "ro"}
+            elif scope_host.is_dir():
+                volumes[str(scope_host)] = {"bind": "/dz", "mode": "ro"}
+            else:
+                volumes[str(scope_host)] = {"bind": "/dz/" + scope_host.name, "mode": "ro"}
+        for sec in manifest.get("secrets", []):
+            host = Path(sec["path"])
+            if not host.is_absolute():
+                host = config.ROOT / host
+            if not host.exists():
+                raise RunnerError(f"Secret file missing: {host}")
+            volumes[str(host)] = {"bind": sec["target"], "mode": "ro"}
+        if tool == "knowledge":
+            config.KNOWLEDGE_DIR.mkdir(parents=True, exist_ok=True)
+            volumes[str(config.KNOWLEDGE_DIR)] = {"bind": "/knowledge", "mode": "ro"}
+        scratch_dir = None
+        if manifest.get("scratch"):
+            scratch_dir = run_out / "_scratch"
+            scratch_dir.mkdir(parents=True, exist_ok=True)
+            volumes[str(scratch_dir)] = {"bind": "/scratch", "mode": "rw"}
+
+        env = {
+            "HOME": "/tmp", "TMPDIR": "/tmp", "PYTHONDONTWRITEBYTECODE": "1",
+            "LANG": "C.UTF-8", "TOOL_PARAMS_JSON": json.dumps(p, default=str),
+            "TOOL_INPUTS_JSON": json.dumps(container_inputs),
+            "TOOL_INPUT_ARTIFACTS_JSON": json.dumps(input_artifacts_env),
+        }
+        if tool == "knowledge":
+            env.update({"KNOWLEDGE_DB": "/knowledge/knowledge.db", "TZ": os.environ.get("TZ", "UTC")})
+        if tool == "thor-lite":
+            env.update({
+                "THOR_LABEL": getattr(config, "THOR_LABEL", "THOR Lite"),
+                "THOR_BIN": getattr(config, "THOR_BINARY", ""),
+            })
+        env.update({str(k): str(v) for k, v in (manifest.get("env") or {}).items()})
+
+        memory = manifest.get("memory", config.DEFAULT_MEMORY)
+        cpus = float(manifest.get("cpus", config.DEFAULT_CPUS))
+        timeout_raw = manifest.get("timeout", config.DEFAULT_TIMEOUT)
+        timeout = 0 if timeout_raw in (None, 0, "0", "") else int(timeout_raw)
+        tmpfs_size = manifest.get("tmpfs", "1g")
+        network_mode = "bridge" if manifest.get("network") == "bridge" else "none"
+        cpu_shares = manifest.get("cpu_shares")
+        blkio_weight = manifest.get("blkio_weight")
+        action_summary = _action_summary(tool, manifest, p, inputs)
+
+        exit_code = None
+        error = None
+        log_text = ""
+        status = "done"
+        t0 = time.time()
+        container = None
+        try:
             cli = client().api
             hc = dict(
                 binds=volumes,
@@ -418,6 +508,9 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
                 hc["cpu_shares"] = int(cpu_shares)
             if blkio_weight:
                 hc["blkio_weight"] = int(blkio_weight)
+            labels = {"dfir.tool": tool, "dfir.case": str(case_id), "dfir.run": str(run_id)}
+            if row.get("job_id") is not None:
+                labels["dfir.job"] = str(row["job_id"])
             code = cli.create_container(
                 image=image,
                 command=args if args else None,
@@ -426,7 +519,7 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
                 user="1000:1000",
                 working_dir="/output",
                 environment=env,
-                labels={"dfir.tool": tool, "dfir.case": str(case_id), "dfir.run": str(run_id)},
+                labels=labels,
             )
             container = cli.inspect_container(code["Id"])
             cid = code["Id"]
@@ -446,97 +539,137 @@ def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_i
                 status = "timeout"
                 error = f"Timed out after {timeout}s"
             logs = cli.logs(cid, stdout=True, stderr=True)
-            if isinstance(logs, bytes):
-                log_text = logs.decode("utf-8", errors="replace")
-            else:
-                log_text = str(logs)
-    except ImageNotFound:
-        exit_code = None
-        status = "error"
-        error = f"Image not found: {image}"
-    except DockerException as exc:
-        exit_code = None
-        status = "error"
-        error = f"Docker error: {exc}"
+            log_text = logs.decode("utf-8", errors="replace") if isinstance(logs, bytes) else str(logs)
+        except ImageNotFound:
+            exit_code = None
+            status = "error"
+            error = f"Image not found: {image}"
+        except DockerException as exc:
+            exit_code = None
+            status = "error"
+            error = f"Docker error: {exc}"
+        except Exception as exc:
+            exit_code = None
+            status = "error"
+            error = str(exc)
+        finally:
+            if container is not None:
+                try:
+                    client().api.remove_container(container["Id"], force=True)
+                except Exception:
+                    pass
+            if scratch_dir is not None:
+                shutil.rmtree(scratch_dir, ignore_errors=True)
+
+        if status == "done" and exit_code not in (0, None):
+            status = "error"
+            if not error:
+                error = f"Tool exited with code {exit_code}"
+
+        log_path = run_out / "_stdout.log"
+        try:
+            log_path.write_text(log_text or "", encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+        duration = round(time.time() - t0, 2)
+        stdout_rel = f"output/run_{run_id}/_stdout.log"
+        outputs = []
+        if status == "done":
+            for f in sorted(run_out.rglob("*")):
+                if not f.is_file() or f.name == "_stdout.log":
+                    continue
+                try:
+                    rel = str(f.relative_to(dz_dir)).replace("\\", "/")
+                    art = register_artifact(
+                        case_id, prepared["dropzone_id"], dz_dir, f,
+                        source=f"run:{run_id}", parent_id=inputs[0]["id"] if inputs else evidence_id,
+                        rel_path=rel, evidence_id=evidence_id,
+                    )
+                    db.execute(
+                        "INSERT OR IGNORE INTO run_outputs(run_id,artifact_id) VALUES(?,?)",
+                        (run_id, art["id"]),
+                    )
+                    outputs.append(art)
+                except Exception as exc:
+                    error = (error + "; " if error else "") + f"register output failed: {exc}"
+
+        deterministic_result = _deterministic_result(status, exit_code, error, duration, outputs)
+        result_summary = deterministic_result
+        if config.TOOL_SUMMARY_ENABLED:
+            result_summary = _llm_result_summary(
+                case_id, tool, action_summary, status, exit_code, error, duration, outputs,
+                log_text or "", deterministic_result,
+            )
+        result = {
+            "run_id": run_id, "tool": tool, "status": status, "exit_code": exit_code,
+            "error": error, "duration_s": duration, "action_summary": action_summary,
+            "result_summary": result_summary, "evidence_id": evidence_id,
+            "outputs": [
+                {"artifact_id": a["id"], "kind": a["kind"], "path": a["path"], "name": a["name"], "size": a["size"]}
+                for a in outputs
+            ],
+            "stdout_tail": (log_text or "")[-3000:], "log_path": stdout_rel,
+        }
+        db.execute(
+            "UPDATE runs SET status=?, exit_code=?, stdout_path=?, error=?, ended_at=?, duration_s=?, "
+            "action_summary=?, result_summary=?, result_json=? WHERE id=?",
+            (status, exit_code, stdout_rel, error, db.now(), duration,
+             action_summary, result_summary, json.dumps(result, default=str), run_id),
+        )
+        return result
     except Exception as exc:
-        exit_code = None
-        status = "error"
-        error = str(exc)
-    finally:
-        if container is not None:
+        return _error_result(run_id, tool, case_id, exc, evidence_id)
+
+
+def wait_tool(run_id, timeout=None, poll_interval=0.2):
+    deadline = time.time() + timeout if timeout is not None else None
+    while True:
+        row = db.one("SELECT * FROM runs WHERE id=?", (int(run_id),))
+        if not row:
+            raise RunnerError(f"Tool run {run_id} not found")
+        if row.get("status") in ("done", "error", "timeout"):
             try:
-                client().api.remove_container(container["Id"], force=True)
+                parsed = json.loads(row.get("result_json") or "{}")
+                if isinstance(parsed, dict) and parsed:
+                    return parsed
             except Exception:
                 pass
-        if scratch_dir is not None:
-            shutil.rmtree(scratch_dir, ignore_errors=True)
+            outs = db.query(
+                "SELECT a.id, a.kind, a.path, a.name, a.size FROM artifacts a "
+                "JOIN run_outputs ro ON ro.artifact_id=a.id WHERE ro.run_id=? ORDER BY a.id",
+                (int(run_id),),
+            )
+            return {
+                "run_id": run_id, "tool": row.get("tool"), "status": row.get("status"),
+                "exit_code": row.get("exit_code"), "error": row.get("error"),
+                "duration_s": row.get("duration_s"), "action_summary": row.get("action_summary"),
+                "result_summary": row.get("result_summary"), "evidence_id": row.get("evidence_id"),
+                "outputs": [
+                    {"artifact_id": o["id"], "kind": o["kind"], "path": o["path"], "name": o["name"], "size": o["size"]}
+                    for o in outs
+                ],
+                "stdout_tail": "", "log_path": row.get("stdout_path") or "",
+            }
+        if deadline is not None and time.time() > deadline:
+            transition_run_to_error(run_id, f"Timed out waiting for tool run after {timeout}s")
+            raise RunnerError(f"Timed out waiting for tool run {run_id}")
+        time.sleep(poll_interval)
 
-    if status == "done" and exit_code not in (0, None):
-        status = "error"
-        if not error:
-            error = f"Tool exited with code {exit_code}"
 
-    log_path = run_out / "_stdout.log"
-    try:
-        log_path.write_text(log_text or "", encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+def transition_run_to_error(run_id, error):
+    row = db.one("SELECT * FROM runs WHERE id=?", (int(run_id),)) or {}
+    return _error_result(int(run_id), row.get("tool") or "", row.get("case_id") or "", error, row.get("evidence_id"))
 
-    duration = round(time.time() - t0, 2)
-    stdout_rel = f"output/run_{run_id}/_stdout.log"
-    outputs = []
-    if status == "done":
-        for f in sorted(run_out.rglob("*")):
-            if not f.is_file():
-                continue
-            if f.name == "_stdout.log":
-                continue
-            try:
-                rel = str(f.relative_to(dz_dir)).replace("\\", "/")
-                art = register_artifact(
-                    case_id, dropzone_id, dz_dir, f,
-                    source=f"run:{run_id}", parent_id=inputs[0]["id"] if inputs else evidence_id,
-                    rel_path=rel, evidence_id=evidence_id,
-                )
-                db.execute(
-                    "INSERT OR IGNORE INTO run_outputs(run_id,artifact_id) VALUES(?,?)",
-                    (run_id, art["id"]),
-                )
-                outputs.append(art)
-            except Exception as exc:
-                error = (error + "; " if error else "") + f"register output failed: {exc}"
 
-    deterministic_result = _deterministic_result(status, exit_code, error, duration, outputs)
-    result_summary = deterministic_result
-    if config.TOOL_SUMMARY_ENABLED:
-        result_summary = _llm_result_summary(
-            case_id, tool, action_summary, status, exit_code, error, duration, outputs,
-            log_text or "", deterministic_result,
-        )
-    db.execute(
-        "UPDATE runs SET status=?, exit_code=?, stdout_path=?, error=?, ended_at=?, duration_s=?, "
-        "action_summary=?, result_summary=? WHERE id=?",
-        (status, exit_code, stdout_rel, error, db.now(), duration, action_summary, result_summary, run_id),
+def run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None, dropzone_id=None, evidence_id=None, scope_path=None):
+    run_id = submit_tool(
+        tool, params, input_artifact_ids, origin=origin, case_id=case_id,
+        dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=scope_path,
     )
-
-    return {
-        "run_id": run_id,
-        "tool": tool,
-        "status": status,
-        "exit_code": exit_code,
-        "error": error,
-        "duration_s": duration,
-        "action_summary": action_summary,
-        "result_summary": result_summary,
-        "evidence_id": evidence_id,
-        "outputs": [
-            {"artifact_id": a["id"], "kind": a["kind"], "path": a["path"], "name": a["name"], "size": a["size"]}
-            for a in outputs
-        ],
-        "stdout_tail": (log_text or "")[-3000:],
-        "log_path": stdout_rel,
-    }
-
+    if getattr(config, "TOOL_INLINE", False):
+        return execute_queued_run(run_id, worker_id="inline")
+    return wait_tool(run_id)
 
 def _short(s, n=120):
     s = " ".join(str(s or "").split())
@@ -717,6 +850,7 @@ def _llm_result_summary(case_id, tool, action, status, exit_code, error, duratio
             max_tokens=config.TOOL_SUMMARY_MAX_TOKENS,
             timeout=25,
             retries=1,
+            gate_wait=getattr(config, "TOOL_SUMMARY_LLM_WAIT", 5),
         )
         text = llm.text_of(resp).strip().replace("\n", " ")
         if text:

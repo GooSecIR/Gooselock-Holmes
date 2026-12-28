@@ -250,6 +250,7 @@ def run_chat_turn(chat_id):
             if not tool_calls:
                 final = content.strip()
                 break
+            batch_calls = []
             for tc in tool_calls:
                 fn = (tc.get("function") or {})
                 name = fn.get("name") or ""
@@ -270,14 +271,24 @@ def run_chat_turn(chat_id):
                     )
                 except Exception:
                     tc_row_id = None
-                try:
-                    result = _execute_chat_tool(case_id, dz, chat_id, name, args)
-                    out_text = json.dumps(result, default=str)
-                    status = "done"
-                except Exception as exc:
-                    result = {"error": str(exc)}
-                    out_text = json.dumps(result, default=str)
-                    status = "error"
+                batch_calls.append({
+                    "tool_call_id": tc.get("id", ""), "name": name, "args": args,
+                    "trace_id": tc_row_id,
+                })
+            batch_results = agent.execute_tool_call_batch(
+                case_id, dz, batch_calls,
+                execute_fn=lambda fn, args: _execute_chat_tool(case_id, dz, chat_id, fn, args),
+            )
+            for call, res in zip(batch_calls, batch_results):
+                res = res or {}
+                name = call.get("name") or ""
+                args = call.get("args") or {}
+                tc_row_id = call.get("trace_id")
+                result = res.get("result")
+                if not isinstance(result, dict):
+                    result = {"error": "Tool failed"} if result is None else result
+                out_text = res.get("text") or json.dumps(result, default=str)
+                status = res.get("status") or "done"
                 summary = _summarize_result(name, result)
                 preview = agent._redact(out_text)[:1200]
                 if tc_row_id:
@@ -298,7 +309,7 @@ def run_chat_turn(chat_id):
                     "result_preview": preview,
                 })
                 messages.append({
-                    "role": "tool", "tool_call_id": tc.get("id", ""), "name": name,
+                    "role": "tool", "tool_call_id": call.get("tool_call_id", ""), "name": name,
                     "content": agent._redact(out_text)[:7000],
                 })
         else:

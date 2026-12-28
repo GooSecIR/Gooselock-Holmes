@@ -1,5 +1,6 @@
+import fcntl
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import config
 
@@ -54,10 +55,16 @@ CREATE TABLE IF NOT EXISTS runs (
     stdout_path TEXT,
     error TEXT,
     started_at TEXT NOT NULL,
+    queued_at TEXT,
     ended_at TEXT,
     duration_s REAL,
     action_summary TEXT,
-    result_summary TEXT
+    result_summary TEXT,
+    resource_class TEXT NOT NULL DEFAULT 'normal',
+    memory_mb INTEGER NOT NULL DEFAULT 0,
+    scope_path TEXT,
+    result_json TEXT,
+    worker_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS run_outputs (
@@ -117,7 +124,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at TEXT NOT NULL,
     started_at TEXT,
     ended_at TEXT,
-    error TEXT
+    error TEXT,
+    worker_id TEXT,
+    heartbeat_at TEXT,
+    lease_expires_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS chats (
@@ -189,6 +200,16 @@ def connect():
 
 
 def init_db():
+    config.ensure_dirs()
+    with open(config.DATA / ".init.lock", "a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            _init_db_unlocked()
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _init_db_unlocked():
     with connect() as conn:
         conn.executescript(SCHEMA)
         run_cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
@@ -197,6 +218,16 @@ def init_db():
                 conn.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
         if "job_id" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN job_id INTEGER")
+        for col, ddl in (
+            ("queued_at", "TEXT"),
+            ("resource_class", "TEXT NOT NULL DEFAULT 'normal'"),
+            ("memory_mb", "INTEGER NOT NULL DEFAULT 0"),
+            ("scope_path", "TEXT"),
+            ("result_json", "TEXT"),
+            ("worker_id", "TEXT"),
+        ):
+            if col not in run_cols:
+                conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
         case_cols = {r[1] for r in conn.execute("PRAGMA table_info(cases)").fetchall()}
         if "analysis_max_steps" not in case_cols:
             conn.execute("ALTER TABLE cases ADD COLUMN analysis_max_steps INTEGER")
@@ -236,6 +267,20 @@ def init_db():
         msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_messages)").fetchall()}
         if "job_id" not in msg_cols:
             conn.execute("ALTER TABLE agent_messages ADD COLUMN job_id INTEGER")
+        job_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        for col, ddl in (
+            ("worker_id", "TEXT"),
+            ("heartbeat_at", "TEXT"),
+            ("lease_expires_at", "TEXT"),
+            ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in job_cols:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status_id ON jobs(status, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_case_status ON jobs(case_id, status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_worker_status ON jobs(worker_id, status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_status_id ON runs(status, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_job_status ON runs(job_id, status)")
         conn.commit()
 
 
@@ -395,3 +440,165 @@ def enqueue_job(case_id, dropzone_id, job_type, payload=None):
         "INSERT INTO jobs(case_id,dropzone_id,type,payload_json,status,created_at) VALUES(?,?,?,?,?,?)",
         (case_id, dropzone_id, job_type, json.dumps(payload or {}), "queued", now()),
     )
+
+
+CASE_WRITER_JOB_TYPES = ("ingest", "analysis", "action_build", "session_build", "action_narrate")
+GLOBAL_SINGLETON_JOB_TYPES = ("knowledge_refresh",)
+
+
+def execute_rowcount(sql, params=()):
+    with connect() as conn:
+        cur = conn.execute(sql, params)
+        conn.commit()
+        return cur.rowcount
+
+
+def _lease_until(seconds):
+    return (datetime.now(timezone.utc) + timedelta(seconds=max(1, int(seconds)))).isoformat(timespec="seconds")
+
+
+def claim_job(worker_id, lease_seconds=90):
+    """Atomically claim the next eligible queued job for one worker."""
+    worker_id = str(worker_id or "worker")
+    ts = now()
+    lease = _lease_until(lease_seconds)
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id").fetchall()
+            chosen = None
+            for raw in rows:
+                job = dict(raw)
+                jtype = job.get("type")
+                case_id = job.get("case_id")
+                if jtype in CASE_WRITER_JOB_TYPES:
+                    other = conn.execute(
+                        "SELECT 1 FROM jobs WHERE case_id=? AND status='running' AND type IN (%s) LIMIT 1"
+                        % ",".join("?" for _ in CASE_WRITER_JOB_TYPES),
+                        (case_id, *CASE_WRITER_JOB_TYPES),
+                    ).fetchone()
+                    if other:
+                        continue
+                if jtype in GLOBAL_SINGLETON_JOB_TYPES:
+                    other = conn.execute(
+                        "SELECT 1 FROM jobs WHERE status='running' AND type=? LIMIT 1",
+                        (jtype,),
+                    ).fetchone()
+                    if other:
+                        continue
+                chosen = job
+                break
+            if chosen is None:
+                conn.commit()
+                return None
+            cur = conn.execute(
+                "UPDATE jobs SET status='running', worker_id=?, started_at=?, heartbeat_at=?, "
+                "lease_expires_at=?, attempts=COALESCE(attempts,0)+1 WHERE id=? AND status='queued'",
+                (worker_id, ts, ts, lease, chosen["id"]),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return None
+            updated = conn.execute("SELECT * FROM jobs WHERE id=?", (chosen["id"],)).fetchone()
+            conn.commit()
+            return dict(updated) if updated else None
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def heartbeat_job(job_id, worker_id, lease_seconds=90):
+    ts = now()
+    lease = _lease_until(lease_seconds)
+    return execute_rowcount(
+        "UPDATE jobs SET heartbeat_at=?, lease_expires_at=? WHERE id=? AND worker_id=? AND status='running'",
+        (ts, lease, int(job_id), str(worker_id)),
+    )
+
+
+def finish_job(job_id, worker_id, status, error=None):
+    return execute_rowcount(
+        "UPDATE jobs SET status=?, ended_at=?, error=?, lease_expires_at=NULL "
+        "WHERE id=? AND worker_id=? AND status='running'",
+        (status, now(), error, int(job_id), str(worker_id)),
+    )
+
+
+def reap_stale_jobs():
+    """Return and mark running jobs whose worker lease has expired."""
+    now_dt = datetime.now(timezone.utc)
+    stale = []
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute("SELECT * FROM jobs WHERE status='running' AND lease_expires_at IS NOT NULL").fetchall()
+            for raw in rows:
+                job = dict(raw)
+                try:
+                    expiry = datetime.fromisoformat(str(job.get("lease_expires_at") or "").replace("Z", "+00:00"))
+                    if expiry.tzinfo is None:
+                        expiry = expiry.replace(tzinfo=timezone.utc)
+                except Exception:
+                    expiry = now_dt
+                if expiry > now_dt:
+                    continue
+                cur = conn.execute(
+                    "UPDATE jobs SET status='error', ended_at=?, error=?, lease_expires_at=NULL "
+                    "WHERE id=? AND status='running' AND worker_id IS ?",
+                    (now(), "Worker lease expired", job["id"], job.get("worker_id")),
+                )
+                if cur.rowcount:
+                    stale.append(job)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return stale
+
+
+def case_has_active_writer(case_id, exclude_job_id=None):
+    sql = (
+        "SELECT 1 FROM jobs WHERE case_id=? AND status='running' AND type IN (%s)"
+        % ",".join("?" for _ in CASE_WRITER_JOB_TYPES)
+    )
+    params = [case_id, *CASE_WRITER_JOB_TYPES]
+    if exclude_job_id is not None:
+        sql += " AND id!=?"
+        params.append(int(exclude_job_id))
+    return one(sql + " LIMIT 1", tuple(params)) is not None
+
+
+def claim_eligible_run(resource_class, available_mb, worker_id="tool-worker"):
+    """Atomically claim the oldest queued run in a class that fits available memory."""
+    worker_id = str(worker_id)
+    ts = now()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE status='queued' AND COALESCE(resource_class,'normal')=? ORDER BY id",
+                (resource_class,),
+            ).fetchall()
+            chosen = None
+            for raw in rows:
+                row = dict(raw)
+                mem = int(row.get("memory_mb") or 0)
+                if mem <= max(0, int(available_mb)):
+                    chosen = row
+                    break
+            if chosen is None:
+                conn.commit()
+                return None
+            cur = conn.execute(
+                "UPDATE runs SET status='running', worker_id=?, started_at=? WHERE id=? AND status='queued'",
+                (worker_id, ts, chosen["id"]),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return None
+            updated = conn.execute("SELECT * FROM runs WHERE id=?", (chosen["id"],)).fetchone()
+            conn.commit()
+            return dict(updated) if updated else None
+        except Exception:
+            conn.rollback()
+            raise
