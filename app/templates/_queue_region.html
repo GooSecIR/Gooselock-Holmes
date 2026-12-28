@@ -54,10 +54,21 @@
         {% if j.current_run_progress.elapsed %} <span class="muted">· elapsed {{ j.current_run_progress.elapsed }}</span>{% endif %}
       </div>
       {% endif %}
+      {% if j.queued_run %}<div class="small muted">+{{ j.queued_runs_count }} more tool call{{ "" if j.queued_runs_count == 1 else "s" }} queued for this job.</div>{% endif %}
+    {% elif j.queued_run %}
+      <div>
+        <span class="badge queued">waiting for tool slot</span>
+        <strong class="mono">{{ j.queued_run.tool }}</strong>
+        <span class="badge {{ 'light' if j.queued_run.resource_class == 'light' else 'normal' }}">{{ j.queued_run.lane_label }}</span>
+        <span class="muted">run <a href="/runs/{{ j.queued_run.id }}">#{{ j.queued_run.id }}</a></span>
+        <span class="muted">· {{ j.queued_run.memory_mb or 0 }} MiB · queued {{ j.queued_run.queued_at or j.queued_run.started_at or "—" }} (waiting {{ j.queued_run.queued_elapsed }})</span>
+      </div>
+      <div class="small muted">{{ j.queued_run.blocked_reason }}{% if j.queued_runs_count > 1 %} · +{{ j.queued_runs_count - 1 }} more tool call{{ "" if j.queued_runs_count - 1 == 1 else "s" }} queued{% endif %}</div>
+      {% if j.queued_run.action_summary %}<div class="small muted">{{ j.queued_run.action_summary }}</div>{% endif %}
     {% elif j.type == 'ingest' %}
       <div class="small muted">Extracting/normalizing outputs or finalizing ingestion…</div>
     {% else %}
-      <div class="small muted">Agent working (LLM / waiting for its tool call)…</div>
+      <div class="small muted">Agent active — LLM request in flight or between steps; no tool call is queued for it.</div>
     {% endif %}
   </div>
   {% endfor %}

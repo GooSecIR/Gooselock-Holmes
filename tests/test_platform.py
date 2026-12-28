@@ -2015,3 +2015,29 @@ def test_llm_concurrency_gate_limits_inflight_requests(monkeypatch):
                  retries=1, timeout=2, gate_wait=0.2)
     release.set()
     t.join(2)
+
+
+def test_queue_page_shows_waiting_tool_for_running_chat_job():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    cid, dz_id = db.create_case("Queue wait", "test")
+    jid = db.enqueue_job(cid, dz_id, "chat_turn", {"chat_id": 1})
+    db.execute(
+        "UPDATE jobs SET status='running', worker_id='w-q', started_at=?, heartbeat_at=?, lease_expires_at=? WHERE id=?",
+        (db.now(), db.now(), db.now(), jid),
+    )
+    busy_rid = db.execute(
+        "INSERT INTO runs(case_id,dropzone_id,origin,job_id,tool,params_json,inputs_json,status,started_at,"
+        "queued_at,resource_class,memory_mb,worker_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (cid, dz_id, "ingest", None, "plaso", "{}", "[]", "running", db.now(), db.now(), "normal", 3072, "w-tool"),
+    )
+    rid = db.execute(
+        "INSERT INTO runs(case_id,dropzone_id,origin,job_id,tool,params_json,inputs_json,status,started_at,"
+        "queued_at,resource_class,memory_mb,worker_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (cid, dz_id, "agent", jid, "duckdb", "{}", "[]", "queued", db.now(), db.now(), "normal", 2048, "w-other"),
+    )
+    page = TestClient(app).get("/queue").text
+    assert "waiting for tool slot" in page
+    assert "duckdb" in page and f"#{rid}" in page and f"#{busy_rid}" in page
+    assert f"waiting for normal / heavy lane (run #{busy_rid} running)" in page
+    assert "Agent working (LLM / waiting for its tool call)" not in page

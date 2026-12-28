@@ -860,16 +860,13 @@ def _queue_context():
         j["elapsed"] = _elapsed_str(j.get("started_at"))
         run = db.one(
             "SELECT id, tool, origin, status, started_at, action_summary, dropzone_id, resource_class, memory_mb, worker_id "
-            "FROM runs WHERE job_id=? AND status='running' ORDER BY id DESC LIMIT 1", (j["id"],)
+            "FROM runs WHERE status='running' AND job_id=? ORDER BY id DESC LIMIT 1", (j["id"],)
         )
-        if not run:
-            run = db.one(
-                "SELECT id, tool, origin, status, started_at, action_summary, dropzone_id, resource_class, memory_mb, worker_id "
-                "FROM runs WHERE case_id=? AND status='running' ORDER BY id DESC LIMIT 1", (j["case_id"],)
-            )
         j["current_run"] = run
         j["current_run_elapsed"] = _elapsed_str(run["started_at"]) if run else ""
         j["current_run_progress"] = _run_progress(j["case_id"], run) if run else None
+        j["queued_run"] = None
+        j["queued_runs_count"] = 0
         j["blocked_reason"] = ""
     for j in queued:
         if j["type"] in db.CASE_WRITER_JOB_TYPES and j["case_id"] in active_writers:
@@ -917,6 +914,15 @@ def _queue_context():
             r["blocked_reason"] = f"waiting for memory budget ({r.get('memory_mb') or 0} MiB needed, {free_memory_mb} MiB free)"
         else:
             r["blocked_reason"] = "ready for next tool-worker poll"
+
+    queued_by_job = {}
+    for r in queued_runs:
+        if r.get("job_id") is not None:
+            queued_by_job.setdefault(int(r["job_id"]), []).append(r)
+    for j in running:
+        waiting = queued_by_job.get(int(j["id"]), [])
+        j["queued_runs_count"] = len(waiting)
+        j["queued_run"] = waiting[0] if waiting else None
 
     tool_queue = _build_tool_queue(running, queued)
     return {
