@@ -44,7 +44,7 @@
         <span class="muted">({{ j.current_run.origin }})</span>
         · run <a href="/runs/{{ j.current_run.id }}">#{{ j.current_run.id }}</a>
         · started {{ j.current_run.started_at }} · elapsed {{ j.current_run_elapsed }}
-        {% if j.current_run.memory_mb %}· {{ j.current_run.memory_mb }} MiB{% endif %}
+        {% if j.current_run.memory_mb %}· {{ j.current_run.memory_mb }} MiB{% endif %}{% if j.current_run.resource_retry %} · <span class="badge normal">retry {{ j.current_run.resource_retry + 1 }}</span>{% endif %}
       </div>
       {% if j.current_run.action_summary %}<div class="small muted">{{ j.current_run.action_summary }}</div>{% endif %}
       {% if j.current_run_progress %}
@@ -61,7 +61,7 @@
         <strong class="mono">{{ j.queued_run.tool }}</strong>
         <span class="badge {{ 'light' if j.queued_run.resource_class == 'light' else 'normal' }}">{{ j.queued_run.lane_label }}</span>
         <span class="muted">run <a href="/runs/{{ j.queued_run.id }}">#{{ j.queued_run.id }}</a></span>
-        <span class="muted">· {{ j.queued_run.memory_mb or 0 }} MiB · queued {{ j.queued_run.queued_at or j.queued_run.started_at or "—" }} (waiting {{ j.queued_run.queued_elapsed }})</span>
+        <span class="muted">· {{ j.queued_run.memory_mb or 0 }} MiB{% if j.queued_run.resource_retry %} · retry {{ j.queued_run.resource_retry + 1 }}{% endif %} · queued {{ j.queued_run.queued_at or j.queued_run.started_at or "—" }} (waiting {{ j.queued_run.queued_elapsed }})</span>
       </div>
       <div class="small muted">{{ j.queued_run.blocked_reason }}{% if j.queued_runs_count > 1 %} · +{{ j.queued_runs_count - 1 }} more tool call{{ "" if j.queued_runs_count - 1 == 1 else "s" }} queued{% endif %}</div>
       {% if j.queued_run.action_summary %}<div class="small muted">{{ j.queued_run.action_summary }}</div>{% endif %}
@@ -80,7 +80,7 @@
 <div class="queue-lanes">
   <div class="card queue-lane-card">
     <div class="queue-summary-head">
-      <span><span class="badge light">light lane</span> <span class="small muted">knowledge · cve-research · cyberchef · db-reader · dissect</span></span>
+      <span><span class="badge light">light lane</span> <span class="small muted">knowledge · cve-research · cyberchef · db-reader · dissect · duckdb/pandas (optimistic; OOM retries normal)</span></span>
       <span class="badge {{ 'running' if light_running else 'ready' }}">{{ 'running' if light_running else 'idle' }}</span>
     </div>
     {% if light_running %}

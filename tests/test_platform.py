@@ -346,6 +346,7 @@ def test_web_pages_tabs_and_default_ai_timeline():
     assert rqueue.status_code == 200 and "Running now" in rqueue.text and "Upcoming tools" in rqueue.text
     assert "Job workers" in rqueue.text and "Tool execution queue" in rqueue.text and "LLM gate" in rqueue.text
     assert "Queued tool calls" in rqueue.text and "Tool worker" in rqueue.text
+    assert "duckdb/pandas (optimistic; OOM retries normal)" in rqueue.text
 
 
 def test_table_api_default_filters_and_sorts():
