@@ -380,3 +380,4 @@ Live verification:
 - `start.sh` now initializes/migrates/reconciles once, starts `DFIR_JOB_WORKERS` (default 3) job workers, one tool worker, and the web app.
 - Added tests for atomic/unique job claims, case-writer exclusion and concurrent chat read-only admission, light/normal lane memory budgeting, parallel light-call ordering while heavy calls wait, and global LLM concurrency/timeout behavior.
 - Verification: `48 passed` in `tests/test_platform.py`; live stack restarted with 3 job workers + 1 tool worker; `/queue` returned 200.
+- Rebuilt `/queue` as a live execution dashboard: job-worker occupancy, tool worker memory usage and light/normal lane state, actual `runs` queue with per-call lane/memory/wait reason, shared LLM gate usage, queued-job wait reasons, planned forecast, and collapsible tool/job history.

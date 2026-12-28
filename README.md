@@ -75,7 +75,7 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 - `/tools` — page listing all registered tools available to the server: availability badge (Docker image present), image, description,
   parameters, memory/CPU/timeout limits, network and evidence-mount flags.
 - **Gentle refreshes:** htmx fragment swaps now preserve page/container scroll, focus/selection, form drafts, and open `<details>`; identical fragments are skipped via `X-DFIR-Fragment-Hash`. Chat/actions/sessions refresh functions preserve message/card scroll and expanded tool/action details. Polls pause while the tab is hidden.
-- `/queue` — what is running now (job type, case, elapsed, current tool/run/progress) and what will run next (ordered queue);
+- `/queue` — live execution dashboard: job-worker occupancy, light/normal tool lanes with memory budget, actual queued/running tool calls and wait reasons, shared LLM gate usage, queued jobs, planned forecast, and collapsible job/tool history;
   includes a collapsible "Job history" of the last 50 completed/failed jobs. Auto-refreshes (htmx, `show:none`) only while work exists.
   All htmx swaps use `outerHTML show:none focus-scroll:false` so polling never scrolls the page/jumps to the top.
 - `/cases/<id>` — **tabs** persist across case pages (Overview, Evidence, Runs, Sessions, Timeline, Agent log). Header includes an Analyze/Re-analyze/Retry full analysis control with a state hint: auto-analysis enabled, clickable queue after ingest, active analysis disabled, and complete fresh retry after gateway/analysis failure:
