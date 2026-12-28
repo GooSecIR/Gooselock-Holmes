@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import re
@@ -808,6 +809,32 @@ def _build_tool_queue(running, queued):
     return items
 
 
+def _llm_gate_usage():
+    cap = max(1, int(getattr(config, "MAX_LLM_CONCURRENCY", 3) or 3))
+    lock_dir = Path(config.DATA) / "locks"
+    used = 0
+    for i in range(cap):
+        path = lock_dir / f"llm-{i:02d}.lock"
+        if not path.exists():
+            continue
+        fh = None
+        try:
+            fh = open(path, "a+")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except BlockingIOError:
+            used += 1
+        except Exception:
+            pass
+        finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+    return {"used": used, "cap": cap, "free": max(0, cap - used)}
+
+
 def _queue_context():
     running = db.query(
         "SELECT j.*, c.title AS case_title FROM jobs j LEFT JOIN cases c ON c.id=j.case_id "
@@ -821,23 +848,95 @@ def _queue_context():
         "SELECT j.*, c.title AS case_title FROM jobs j LEFT JOIN cases c ON c.id=j.case_id "
         "WHERE j.status IN ('done','error') ORDER BY j.id DESC LIMIT 50"
     )
+    job_worker_cap = max(1, int(getattr(config, "JOB_WORKERS", 3) or 3))
+    active_writers = {}
+    active_refresh = None
+    for j in running:
+        if j["type"] in db.CASE_WRITER_JOB_TYPES:
+            active_writers.setdefault(j["case_id"], j)
+        if j["type"] in db.GLOBAL_SINGLETON_JOB_TYPES:
+            active_refresh = j
     for j in running:
         j["elapsed"] = _elapsed_str(j.get("started_at"))
         run = db.one(
-            "SELECT id, tool, origin, status, started_at, action_summary, dropzone_id FROM runs "
-            "WHERE case_id=? AND status='running' ORDER BY id DESC LIMIT 1", (j["case_id"],)
+            "SELECT id, tool, origin, status, started_at, action_summary, dropzone_id, resource_class, memory_mb, worker_id "
+            "FROM runs WHERE status='running' AND job_id=? ORDER BY id DESC LIMIT 1", (j["id"],)
         )
         j["current_run"] = run
         j["current_run_elapsed"] = _elapsed_str(run["started_at"]) if run else ""
         j["current_run_progress"] = _run_progress(j["case_id"], run) if run else None
+        j["queued_run"] = None
+        j["queued_runs_count"] = 0
+        j["blocked_reason"] = ""
+    for j in queued:
+        if j["type"] in db.CASE_WRITER_JOB_TYPES and j["case_id"] in active_writers:
+            w = active_writers[j["case_id"]]
+            j["blocked_reason"] = f"waiting for case writer job #{w['id']} ({w['type']})"
+        elif j["type"] in db.GLOBAL_SINGLETON_JOB_TYPES and active_refresh:
+            j["blocked_reason"] = f"waiting for active {active_refresh['type']} job #{active_refresh['id']}"
+        elif len(running) >= job_worker_cap:
+            j["blocked_reason"] = "all job workers are busy"
+        else:
+            j["blocked_reason"] = "ready for next free job worker"
     for j in history:
         j["elapsed"] = _duration_between(j.get("started_at"), j.get("ended_at"))
+
+    run_sql = (
+        "SELECT r.*, c.title AS case_title, j.type AS job_type, j.worker_id AS job_worker_id "
+        "FROM runs r LEFT JOIN cases c ON c.id=r.case_id LEFT JOIN jobs j ON j.id=r.job_id "
+    )
+    running_runs = db.query(run_sql + "WHERE r.status='running' ORDER BY r.id")
+    queued_runs = db.query(run_sql + "WHERE r.status='queued' ORDER BY r.id")
+    history_runs = db.query(run_sql + "WHERE r.status IN ('done','error','timeout') ORDER BY r.id DESC LIMIT 30")
+    for r in running_runs:
+        r["elapsed"] = _elapsed_str(r.get("started_at"))
+        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal"
+    for r in history_runs:
+        r["duration_label"] = _duration_between(r.get("started_at"), r.get("ended_at"))
+        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal"
+    budget_mb = max(1, int(getattr(config, "TOOL_MEMORY_BUDGET_MB", 4096) or 4096))
+    used_memory_mb = sum(int(r.get("memory_mb") or 0) for r in running_runs)
+    free_memory_mb = max(0, budget_mb - used_memory_mb)
+    light_running = next((r for r in running_runs if r.get("resource_class") == "light"), None)
+    normal_running = next((r for r in running_runs if r.get("resource_class") != "light"), None)
+    for r in queued_runs:
+        cls = r.get("resource_class") or "normal"
+        r["lane_label"] = "Light" if cls == "light" else "Normal"
+        r["queued_elapsed"] = _elapsed_str(r.get("queued_at") or r.get("started_at"))
+        same_lane = light_running if cls == "light" else normal_running
+        parent_type = r.get("job_type") or ""
+        case_active_writer = active_writers.get(r.get("case_id"))
+        if parent_type and parent_type not in db.CASE_WRITER_JOB_TYPES and case_active_writer:
+            r["blocked_reason"] = f"case writer job #{case_active_writer['id']} active — will fail fast"
+        elif same_lane:
+            r["blocked_reason"] = f"waiting for {r['lane_label'].lower()} lane (run #{same_lane['id']} running)"
+        elif int(r.get("memory_mb") or 0) > free_memory_mb:
+            r["blocked_reason"] = f"waiting for memory budget ({r.get('memory_mb') or 0} MiB needed, {free_memory_mb} MiB free)"
+        else:
+            r["blocked_reason"] = "ready for next tool-worker poll"
+
+    queued_by_job = {}
+    for r in queued_runs:
+        if r.get("job_id") is not None:
+            queued_by_job.setdefault(int(r["job_id"]), []).append(r)
+    for j in running:
+        waiting = queued_by_job.get(int(j["id"]), [])
+        j["queued_runs_count"] = len(waiting)
+        j["queued_run"] = waiting[0] if waiting else None
+
     tool_queue = _build_tool_queue(running, queued)
     return {
         "running_jobs": running, "queued_jobs": queued, "history_jobs": history,
-        "tool_queue": tool_queue, "has_work": bool(running or queued),
+        "tool_queue": tool_queue,
+        "running_runs": running_runs, "queued_runs": queued_runs, "history_runs": history_runs,
+        "light_running": light_running, "normal_running": normal_running,
+        "light_queued_count": sum(1 for r in queued_runs if r.get("resource_class") == "light"),
+        "normal_queued_count": sum(1 for r in queued_runs if r.get("resource_class") != "light"),
+        "job_workers": {"busy": len(running), "cap": job_worker_cap, "idle": max(0, job_worker_cap - len(running))},
+        "tool_memory": {"used": used_memory_mb, "budget": budget_mb, "free": free_memory_mb},
+        "llm_gate": _llm_gate_usage(),
+        "has_work": bool(running or queued or running_runs or queued_runs),
     }
-
 
 @app.get("/queue", response_class=HTMLResponse)
 def queue_page(request: Request):

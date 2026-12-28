@@ -1,4 +1,6 @@
+import contextvars
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import config, db, jobctx, llm, runner, timeline
 
@@ -353,6 +355,117 @@ def _execute_tool(case_id, dz, name, args):
     raise ValueError(f"Unknown tool: {name}")
 
 
+
+def _normalize_run_if_needed(fn, args, result):
+    if fn != "run_tool" or not isinstance(result, dict) or result.get("status") != "done":
+        return
+    tool = str((args or {}).get("tool") or "")
+    if tool not in ("chainsaw", "hayabusa", "plaso", "thor-lite"):
+        return
+    try:
+        from . import ingest
+        run = db.one("SELECT * FROM runs WHERE id=?", (int(result.get("run_id") or 0),))
+        if run:
+            ingest.normalize_run(run)
+    except Exception:
+        pass
+
+
+def execute_tool_call_batch(case_id, dz, calls, execute_fn=None, max_light=None):
+    """Execute one LLM turn's tool calls.
+
+    Local read-only calls run concurrently; Docker run_tool calls are submitted
+    to the tool queue and awaited while light calls execute; writes run serially.
+    Results are always returned in the original tool_call order.
+    """
+    if execute_fn is None:
+        execute_fn = lambda fn, args: _execute_tool(case_id, dz, fn, args)
+    calls = list(calls or [])
+    results = [None] * len(calls)
+    if not calls:
+        return results
+
+    def _run_local(fn, args):
+        return execute_fn(fn, args)
+
+    light_idx = [i for i, c in enumerate(calls) if c.get("name") in runner.LOCAL_LIGHT_TOOLS]
+    max_workers = max(1, min(int(max_light or getattr(config, "LIGHT_TOOL_CONCURRENCY", 4) or 4), max(1, len(light_idx))))
+    executor = ThreadPoolExecutor(max_workers=max_workers) if light_idx else None
+    futures = {}
+    heavy = []
+    try:
+        for idx, call in enumerate(calls):
+            fn = call.get("name") or ""
+            args = call.get("args") if isinstance(call.get("args"), dict) else {}
+            try:
+                if fn in runner.LOCAL_LIGHT_TOOLS and executor is not None:
+                    ctx = contextvars.copy_context()
+                    fut = executor.submit(ctx.run, _run_local, fn, args)
+                    futures[fut] = idx
+                elif fn == "run_tool":
+                    tool = args.get("tool")
+                    if not tool:
+                        raise ValueError("tool is required")
+                    params = args.get("params") or {}
+                    inputs = args.get("input_artifact_ids") or []
+                    if not isinstance(inputs, list):
+                        raise ValueError("input_artifact_ids must be a list of integers")
+                    inputs = [int(x) for x in inputs]
+                    eid = args.get("evidence_id")
+                    eid = int(eid) if eid is not None else None
+                    run_id = runner.submit_tool(
+                        tool, params, inputs, origin="agent", case_id=case_id,
+                        dropzone_id=dz["id"], evidence_id=eid,
+                    )
+                    heavy.append((idx, call, run_id))
+            except Exception as exc:
+                result = {"error": str(exc)}
+                results[idx] = {"result": result, "status": "error", "text": json.dumps(result, default=str)}
+
+        # Writes/unknown tools run serially; reads and heavy calls are already moving.
+        for idx, call in enumerate(calls):
+            if results[idx] is not None:
+                continue
+            fn = call.get("name") or ""
+            if fn in runner.LOCAL_LIGHT_TOOLS or fn == "run_tool":
+                continue
+            args = call.get("args") if isinstance(call.get("args"), dict) else {}
+            try:
+                result = execute_fn(fn, args)
+                results[idx] = {"result": result, "status": "done", "text": json.dumps(result, default=str)}
+            except Exception as exc:
+                result = {"error": str(exc)}
+                results[idx] = {"result": result, "status": "error", "text": json.dumps(result, default=str)}
+
+        for idx, call, run_id in heavy:
+            fn = call.get("name") or "run_tool"
+            args = call.get("args") if isinstance(call.get("args"), dict) else {}
+            try:
+                if getattr(config, "TOOL_INLINE", False):
+                    result = runner.execute_queued_run(run_id, worker_id="inline")
+                else:
+                    result = runner.wait_tool(run_id)
+                _normalize_run_if_needed(fn, args, result)
+                status = result.get("status") if isinstance(result, dict) else "done"
+                results[idx] = {"result": result, "status": "error" if status in ("error", "timeout") else "done",
+                                "text": json.dumps(result, default=str)}
+            except Exception as exc:
+                result = {"error": str(exc)}
+                results[idx] = {"result": result, "status": "error", "text": json.dumps(result, default=str)}
+
+        for fut in as_completed(list(futures)):
+            idx = futures[fut]
+            try:
+                result = fut.result()
+                results[idx] = {"result": result, "status": "done", "text": json.dumps(result, default=str)}
+            except Exception as exc:
+                result = {"error": str(exc)}
+                results[idx] = {"result": result, "status": "error", "text": json.dumps(result, default=str)}
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+    return results
+
 def _drain_context_notes(case_id, messages, seen_id, step=None):
     notes = db.list_context_notes(case_id, after_id=seen_id, limit=200)
     for n in notes:
@@ -446,6 +559,7 @@ def run_analysis(case_id, dropzone_id=None, max_steps=None):
                     continue
             draft = content.strip()
             break
+        batch_calls = []
         for tc in tool_calls:
             fn = (tc.get("function") or {}).get("name") or ""
             raw_args = (tc.get("function") or {}).get("arguments") or "{}"
@@ -455,17 +569,15 @@ def run_analysis(case_id, dropzone_id=None, max_steps=None):
                     targs = {}
             except Exception:
                 targs = {}
-            try:
-                result = _execute_tool(case_id, dz, fn, targs)
-                out_text = json.dumps(result, default=str)
-            except Exception as exc:
-                out_text = json.dumps({"error": str(exc)})
-            out_text = _redact(out_text)
+            batch_calls.append({"tool_call_id": tc.get("id", ""), "name": fn, "args": targs})
+        batch_results = execute_tool_call_batch(case_id, dz, batch_calls, execute_fn=lambda fn, args: _execute_tool(case_id, dz, fn, args))
+        for call, res in zip(batch_calls, batch_results):
+            out_text = _redact((res or {}).get("text") or json.dumps({"error": "Tool failed"}))
             messages.append({
-                "role": "tool", "tool_call_id": tc.get("id", ""), "name": fn,
+                "role": "tool", "tool_call_id": call["tool_call_id"], "name": call["name"],
                 "content": out_text[:7000],
             })
-            _save_message(case_id, "tool", out_text[:20000], {"tool_call_id": tc.get("id"), "name": fn, "args": targs})
+            _save_message(case_id, "tool", out_text[:20000], {"tool_call_id": call["tool_call_id"], "name": call["name"], "args": call["args"]})
     else:
         draft = draft or "Analysis reached the maximum step limit before producing a final summary."
 

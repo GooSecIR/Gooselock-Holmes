@@ -21,7 +21,7 @@ LLM_BASE_URL = os.environ.get(
     "DFIR_LLM_BASE_URL", "https://opencode.ai/inference/go/openai/v1"
 ).rstrip("/")
 LLM_MODEL = os.environ.get("DFIR_LLM_MODEL", "qwen3.8-flash")
-LLM_SUMMARY_MODEL = os.environ.get("DFIR_LLM_SUMMARY_MODEL", "qwen3.8-max")
+LLM_SUMMARY_MODEL = os.environ.get("DFIR_LLM_SUMMARY_MODEL", LLM_MODEL)
 LLM_USER_AGENT = os.environ.get("DFIR_LLM_USER_AGENT", "dfir-agent/1.0")
 LLM_MAX_STEPS = int(os.environ.get("DFIR_LLM_MAX_STEPS", "45"))
 LLM_IDLE_TIMEOUT = float(os.environ.get("DFIR_LLM_IDLE_TIMEOUT", "90"))
@@ -55,14 +55,13 @@ THOR_BINARY = os.environ.get("DFIR_THOR_BINARY", "").strip()
 DISSECT_INGEST = os.environ.get("DFIR_DISSECT_INGEST", "1") == "1"
 DISSECT_BUNDLE_INGEST = os.environ.get("DFIR_DISSECT_BUNDLE_INGEST", "1") == "1"
 
-# Free models are NOT used by default (Go rejects deepseek-v4.1-flash-free for API clients).
-# Change these two env vars to experiment with other models available to the account.
+# All LLM paths default to LLM_MODEL (qwen3.8-flash). Explicit env vars can still override.
 TOOL_SUMMARY_ENABLED = os.environ.get("DFIR_TOOL_SUMMARY_ENABLED", "1") == "1"
-TOOL_SUMMARY_MODEL = os.environ.get("DFIR_TOOL_SUMMARY_MODEL", "deepseek-v4.1-flash")
+TOOL_SUMMARY_MODEL = os.environ.get("DFIR_TOOL_SUMMARY_MODEL", LLM_MODEL)
 TOOL_SUMMARY_MAX_TOKENS = int(os.environ.get("DFIR_TOOL_SUMMARY_MAX_TOKENS", "400"))
 
 SESSION_LLM_ENABLED = os.environ.get("DFIR_SESSION_LLM_ENABLED", "1") == "1"
-SESSION_LLM_MODEL = os.environ.get("DFIR_SESSION_LLM_MODEL", "deepseek-v4.1-flash")
+SESSION_LLM_MODEL = os.environ.get("DFIR_SESSION_LLM_MODEL", LLM_MODEL)
 SESSION_LLM_MAX_TOKENS = int(os.environ.get("DFIR_SESSION_LLM_MAX_TOKENS", "6000"))
 SESSION_GAP_MINUTES = int(os.environ.get("DFIR_SESSION_GAP_MINUTES", "30"))
 SESSION_FREEFORM_MODEL = os.environ.get("DFIR_SESSION_FREEFORM_MODEL", LLM_MODEL)
@@ -74,7 +73,7 @@ ACTION_NARRATOR_MODEL = os.environ.get("DFIR_ACTION_NARRATOR_MODEL", LLM_MODEL)
 ACTION_NARRATOR_MAX_TOKENS = int(os.environ.get("DFIR_ACTION_NARRATOR_MAX_TOKENS", "6000"))
 ACTION_NARRATOR_BATCH = int(os.environ.get("DFIR_ACTION_NARRATOR_BATCH", "30"))
 ACTION_NARRATOR_TIMEOUT = int(os.environ.get("DFIR_ACTION_NARRATOR_TIMEOUT", "90"))
-ACTION_NARRATOR_WORKERS = int(os.environ.get("DFIR_ACTION_NARRATOR_WORKERS", "4"))
+ACTION_NARRATOR_WORKERS = int(os.environ.get("DFIR_ACTION_NARRATOR_WORKERS", "2"))
 CHAT_MODEL = os.environ.get("DFIR_CHAT_MODEL", LLM_MODEL)
 CHAT_MAX_STEPS = int(os.environ.get("DFIR_CHAT_MAX_STEPS", "24"))
 CHAT_MAX_TOKENS = int(os.environ.get("DFIR_CHAT_MAX_TOKENS", "6000"))
@@ -101,7 +100,16 @@ ACTION_TIMELINE_CASES = {
 def action_timeline_enabled(case_id):
     return str(case_id) in ACTION_TIMELINE_CASES
 
-MAX_TOOL_CONCURRENCY = int(os.environ.get("DFIR_MAX_TOOL_CONCURRENCY", "2"))
+JOB_WORKERS = int(os.environ.get("DFIR_JOB_WORKERS", "3"))
+JOB_HEARTBEAT_SECONDS = float(os.environ.get("DFIR_JOB_HEARTBEAT_SECONDS", "10"))
+JOB_LEASE_SECONDS = int(os.environ.get("DFIR_JOB_LEASE_SECONDS", "90"))
+TOOL_INLINE = os.environ.get("DFIR_TOOL_INLINE", "0") == "1"
+TOOL_MEMORY_BUDGET_MB = int(os.environ.get("DFIR_TOOL_MEMORY_BUDGET_MB", "4096"))
+OPTIMISTIC_TOOL_MEMORY_MB = int(os.environ.get("DFIR_OPTIMISTIC_TOOL_MEMORY_MB", "1024"))
+LIGHT_TOOL_CONCURRENCY = int(os.environ.get("DFIR_LIGHT_TOOL_CONCURRENCY", "4"))
+MAX_LLM_CONCURRENCY = max(1, int(os.environ.get("DFIR_MAX_LLM_CONCURRENCY", "3")))
+LLM_CONCURRENCY_WAIT = float(os.environ.get("DFIR_LLM_CONCURRENCY_WAIT", "300"))
+TOOL_SUMMARY_LLM_WAIT = float(os.environ.get("DFIR_TOOL_SUMMARY_LLM_WAIT", "5"))
 DEFAULT_MEMORY = os.environ.get("DFIR_DEFAULT_MEMORY", "2g")
 DEFAULT_CPUS = float(os.environ.get("DFIR_DEFAULT_CPUS", "2"))
 DEFAULT_TIMEOUT = int(os.environ.get("DFIR_DEFAULT_TIMEOUT", "600"))
