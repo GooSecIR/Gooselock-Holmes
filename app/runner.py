@@ -18,8 +18,8 @@ class RunnerError(Exception):
     pass
 
 
-LIGHT_TOOL_NAMES = frozenset({"knowledge", "cve-research", "cyberchef", "db-reader", "dissect"})
-OPTIMISTIC_LIGHT_TOOLS = frozenset({"duckdb", "pandas"})
+LIGHT_TOOL_NAMES = frozenset({"knowledge", "cve-research", "cyberchef", "db-reader", "duckdb", "pandas"})
+IO_HEAVY_TOOL_NAMES = frozenset({"plaso"})
 LOCAL_LIGHT_TOOLS = frozenset({"list_evidence", "sql_query", "read_artifact", "read_run_log"})
 _CLIENT = None
 _AVAIL_CACHE = {}
@@ -229,7 +229,11 @@ def _resolve_scope(dz_dir, manifest, tool, case_id, dropzone_id, inputs, evidenc
 
 
 def tool_resource_class(tool):
-    return "light" if tool in LIGHT_TOOL_NAMES else "normal"
+    if tool in LIGHT_TOOL_NAMES:
+        return "light"
+    if tool in IO_HEAVY_TOOL_NAMES:
+        return "io-heavy"
+    return "normal"
 
 
 def is_light_tool(tool):
@@ -237,12 +241,6 @@ def is_light_tool(tool):
 
 
 def submission_resources(tool, prepared):
-    """Tools that are usually small start in the light lane with an optimistic
-    memory limit; OOM/SIGKILL attempts are requeued once in the normal lane."""
-    if tool in OPTIMISTIC_LIGHT_TOOLS:
-        cap = max(256, int(getattr(config, "OPTIMISTIC_TOOL_MEMORY_MB", 1024) or 1024))
-        mem = min(int(prepared.get("memory_mb") or cap), cap)
-        return "light", mem
     return prepared.get("resource_class") or "normal", int(prepared.get("memory_mb") or 0)
 
 
@@ -400,29 +398,6 @@ def _error_result(run_id, tool, case_id, error, evidence_id=None, action_summary
          json.dumps(result, default=str), run_id),
     )
     return result
-
-
-def _requeue_optimistic_light(run_id, tool, row, prepared, oom_killed, exit_code):
-    if (row.get("resource_class") or "normal") != "light":
-        return False
-    if tool not in OPTIMISTIC_LIGHT_TOOLS:
-        return False
-    if int(row.get("resource_retry") or 0) >= 1:
-        return False
-    if not (oom_killed or exit_code == 137):
-        return False
-    target_mem = int(prepared.get("memory_mb") or 2048)
-    dz_dir = prepared.get("dz_dir")
-    if dz_dir is not None:
-        shutil.rmtree(Path(dz_dir) / "output" / f"run_{int(run_id)}", ignore_errors=True)
-    ts = db.now()
-    db.execute(
-        "UPDATE runs SET status='queued', resource_class='normal', memory_mb=?, "
-        "resource_retry=COALESCE(resource_retry,0)+1, worker_id=NULL, queued_at=?, started_at=?, "
-        "ended_at=NULL, duration_s=NULL, exit_code=NULL, stdout_path=NULL, error=?, result_json=NULL WHERE id=?",
-        (target_mem, ts, ts, "OOM in optimistic light attempt; requeued normal", int(run_id)),
-    )
-    return True
 
 
 def _execute_queued_run_once(run_id, worker_id="tool-worker"):
@@ -605,15 +580,10 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
 
         if status == "done" and exit_code not in (0, None):
             status = "error"
-            if not error:
+            if oom_killed or exit_code == 137:
+                error = f"Out of memory: exceeded container memory limit ({memory})"
+            elif not error:
                 error = f"Tool exited with code {exit_code}"
-
-        if _requeue_optimistic_light(run_id, tool, row, prepared, oom_killed, exit_code):
-            return {
-                "run_id": run_id, "tool": tool, "status": "queued",
-                "error": "OOM in optimistic light attempt; requeued normal",
-                "requeued": True, "resource_retry": int(row.get("resource_retry") or 0) + 1,
-            }
 
         log_path = run_out / "_stdout.log"
         try:
@@ -791,10 +761,10 @@ def refresh_knowledge_db(force=False, case_id=None, dropzone_id=None, job_id=Non
         return {"status": "error", "error": "refresh_knowledge_db requires a case/dropzone context"}
     params = {"action": "refresh", "force": bool(force)}
     run_id = db.execute(
-        "INSERT INTO runs(case_id,dropzone_id,origin,job_id,tool,params_json,inputs_json,status,started_at,action_summary) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO runs(case_id,dropzone_id,origin,job_id,tool,params_json,inputs_json,status,started_at,"
+        "action_summary,resource_class,memory_mb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (case_id, dropzone_id, "knowledge", job_id, "knowledge", json.dumps(params, default=str),
-         "[]", "running", db.now(), "Refresh offline knowledge database (KEV/NVD/ATT&CK)"),
+         "[]", "running", db.now(), "Refresh offline knowledge database (KEV/NVD/ATT&CK)", "light", 0),
     )
     t0 = time.time()
     result = update_knowledge_direct(force=force)

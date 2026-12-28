@@ -560,11 +560,12 @@ details > summary { cursor: pointer; }
 .queue-h2-note { font-size: 12px; font-weight: 400; color: #6b778c; margin-left: 6px; }
 .queue-worker-badge { background: #f4f5f7; color: #42526e; }
 .queue-running-card { padding: 12px 16px; margin-bottom: 10px; }
-.queue-lanes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.queue-lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .queue-lane-card { margin-bottom: 10px; }
 .queue-lane-run { line-height: 1.6; }
 .badge.light { background: #e3fcef; color: #006644; }
 .badge.normal { background: #fffae6; color: #974f0c; }
+.badge.io-heavy { background: #ffebe6; color: #bf2600; }
 @media (max-width: 900px) {
   .queue-summary-grid, .queue-lanes { grid-template-columns: 1fr; }
 }

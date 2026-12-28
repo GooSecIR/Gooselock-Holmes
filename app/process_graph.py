@@ -1,6 +1,7 @@
 """Build a Mermaid flowchart describing the analysis process for a case:
-evidence -> extraction -> forensic tools -> combined timeline/context -> agent loop -> outputs.
-Nodes reflect actual runs (statuses/durations/timestamps) and planned future steps.
+per-evidence ingest groups (source -> extraction -> forensic tools) -> combined
+timeline/context -> agent loop -> outputs. Nodes reflect actual runs
+(statuses/durations/timestamps) and planned future steps.
 """
 import json
 from collections import OrderedDict
@@ -145,12 +146,18 @@ def build_process_graph(case_id):
     any_busy = any(j["status"] in ("queued", "running") for j in jobs) or case["status"] in ("ingesting", "analyzing")
 
     lines = []
-    node_defs = []          # (subgraph, id, label, cls)
+    node_defs = []          # (subgraph, group, id, label, cls)
     edges = []              # (a, b, dotted)
     subgraphs = OrderedDict()
+    ingest_groups = OrderedDict()
+    current_group = [None]
 
     def add_node(sg, nid, label, cls="done"):
-        node_defs.append((sg, nid, label, cls))
+        group = current_group[0] if sg == "INGEST" else None
+        node_defs.append((sg, group, nid, label, cls))
+
+    def ingest_group(group_id, title):
+        ingest_groups[group_id] = title
 
     def add_edge(a, b, dotted=False):
         for i, (ea, eb, ed) in enumerate(edges):
@@ -169,8 +176,8 @@ def build_process_graph(case_id):
                 return r
         return None
 
-    # ---------------- Phase 1: Evidence & extraction ----------------
-    sg("P1", "1. Evidence units and extraction")
+    # ---------------- Phase 1: Ingest by evidence ----------------
+    sg("INGEST", "1. Ingest by evidence")
     unit_specs = []
 
     def _tree_run(dz_runs, eid):
@@ -224,16 +231,23 @@ def build_process_graph(case_id):
         roots = [a for a in uploads if (a.get("evidence_id") or a["id"]) == a["id"]]
         dz_runs = runs_per_dz.get(dzid, [])
         if not roots:
+            current_group[0] = None
             nid = _nid("NOEV", dzid)
-            add_node("P1", nid, f"Dropzone {_esc(dz['name'])}<br/>no uploaded evidence", "planned")
+            add_node("INGEST", nid, f"Dropzone {_esc(dz['name'])}<br/>no uploaded evidence", "planned")
             continue
         for root in roots:
             eid = root.get("evidence_id") or root["id"]
             unit_arts = [a for a in dz_arts if a.get("evidence_id") == eid]
             size_s = f"{root['size'] / (1024*1024):.1f} MB" if (root.get("size") or 0) >= 1024 * 1024 else f"{root.get('size') or 0} B"
             unit_id = _nid("EVU", dzid, eid)
+            group_id = _nid("EVG", dzid, eid)
+            group_title = f"Evidence #{eid} · {_esc(root['name'], 55)}"
+            if len(dzs) > 1:
+                group_title += f" · {_esc(dz['name'], 25)}"
+            ingest_group(group_id, group_title)
+            current_group[0] = group_id
             add_node(
-                "P1", unit_id,
+                "INGEST", unit_id,
                 f"Evidence unit #{eid}<br/>{_esc(root['name'], 70)}<br/>{_esc(KIND_LABELS.get(root['kind'], root['kind']))} · {size_s}",
                 "evidence",
             )
@@ -248,14 +262,14 @@ def build_process_graph(case_id):
                 else:
                     ex_label = "Archive extraction (7z)<br/>planned"
                     ex_cls = "planned"
-                add_node("P1", ex_id, ex_label, ex_cls)
+                add_node("INGEST", ex_id, ex_label, ex_cls)
                 add_edge(unit_id, ex_id, dotted=(ex_cls == "planned"))
                 anchor = ex_id
                 images = [a for a in unit_arts if a.get("kind") == "disk_image" and a["id"] != root["id"]]
                 for img in images:
                     img_id = _nid("IMG", dzid, img["id"])
                     add_node(
-                        "P1", img_id,
+                        "INGEST", img_id,
                         f"Extracted image<br/>{_esc(img['name'], 70)}<br/>{_esc(KIND_LABELS.get(img['kind'], img['kind']))} · artifact #{img['id']}",
                         "evidence",
                     )
@@ -267,22 +281,23 @@ def build_process_graph(case_id):
                 "dz": dz, "dzid": dzid, "dz_dir": dz_dir, "eid": eid,
                 "root": root, "unit_arts": unit_arts, "unit_id": unit_id,
                 "anchor": anchor, "image_nodes": image_nodes, "dz_runs": dz_runs,
+                "group": group_id,
             })
 
     # ---------------- Phase 2: Forensic tools per evidence unit ----------------
-    sg("P2", "2. Per-evidence ingest tools and timeline extraction")
     dissect_nodes = []
     tool_nodes_created = 0
 
     def _attach_timeline(nid, anchor_id, run, label, extra_line=""):
         nonlocal tool_nodes_created
         cls = _status_class(run)
-        add_node("P2", nid, f"{label}<br/>{extra_line}{_esc(_run_brief(run))}", cls)
+        add_node("INGEST", nid, f"{label}<br/>{extra_line}{_esc(_run_brief(run))}", cls)
         add_edge(anchor_id, nid, dotted=(cls == "planned"))
         add_edge(nid, "TIMELINE", dotted=(cls == "planned"))
         tool_nodes_created += 1
 
     for spec in unit_specs:
+        current_group[0] = spec["group"]
         dz = spec["dz"]
         dzid = spec["dzid"]
         dz_dir = spec["dz_dir"]
@@ -314,7 +329,7 @@ def build_process_graph(case_id):
             if tree_run or config.DISSECT_INGEST:
                 tree_id = _nid("TREE", dzid, eid)
                 cls = _status_class(tree_run)
-                add_node("P2", tree_id, f"Dissect tree summary<br/>compact LLM-readable evidence map<br/>{_esc(_run_brief(tree_run))}", cls)
+                add_node("INGEST", tree_id, f"Dissect tree summary<br/>compact LLM-readable evidence map<br/>{_esc(_run_brief(tree_run))}", cls)
                 add_edge(anchor, tree_id, dotted=(cls == "planned"))
                 dissect_nodes.append(tree_id)
                 tool_nodes_created += 1
@@ -329,7 +344,7 @@ def build_process_graph(case_id):
                 run = _unit_run(dz_runs, eid, "dissect-bundle")
                 nid = _nid("T", dzid, eid, "dissect_bundle")
                 cls = _status_class(run)
-                add_node("P2", nid, f"Dissect bundle (scoped)<br/>host · users · apps · services · persistence<br/>{_esc(_run_brief(run))}", cls)
+                add_node("INGEST", nid, f"Dissect bundle (scoped)<br/>host · users · apps · services · persistence<br/>{_esc(_run_brief(run))}", cls)
                 add_edge(anchor, nid, dotted=(cls == "planned"))
                 dissect_nodes.append(nid)
                 tool_nodes_created += 1
@@ -354,7 +369,7 @@ def build_process_graph(case_id):
                     cls, stat = "running", "running / pending finalize"
                 else:
                     cls, stat = "planned", "pending"
-                add_node("P2", nid, f"Built-in timeline extractors (scoped)<br/>CSV / JSON / logs / file mtimes<br/>{stat}", cls)
+                add_node("INGEST", nid, f"Built-in timeline extractors (scoped)<br/>CSV / JSON / logs / file mtimes<br/>{stat}", cls)
                 add_edge(anchor, nid, dotted=(cls == "planned"))
                 add_edge(nid, "TIMELINE", dotted=(cls == "planned"))
                 tool_nodes_created += 1
@@ -365,7 +380,7 @@ def build_process_graph(case_id):
             tree_id = _nid("TREE", dzid, eid, img["id"])
             if tree_run or config.DISSECT_INGEST:
                 cls = _status_class(tree_run)
-                add_node("P2", tree_id, f"Dissect image tree summary<br/>compact LLM-readable filesystem map<br/>{_esc(_run_brief(tree_run))}", cls)
+                add_node("INGEST", tree_id, f"Dissect image tree summary<br/>compact LLM-readable filesystem map<br/>{_esc(_run_brief(tree_run))}", cls)
                 add_edge(img_node, tree_id, dotted=(cls == "planned"))
                 dissect_nodes.append(tree_id)
                 tool_nodes_created += 1
@@ -376,7 +391,7 @@ def build_process_graph(case_id):
                 run = _unit_tool_run(dz_runs, eid, ("dissect-bundle", "dissect"))
                 nid = _nid("T", dzid, eid, img["id"], "dissect")
                 cls = _status_class(run)
-                add_node("P2", nid, f"Dissect direct artifact queries<br/>image parsed without persistent extraction<br/>{_esc(_run_brief(run))}", cls)
+                add_node("INGEST", nid, f"Dissect direct artifact queries<br/>image parsed without persistent extraction<br/>{_esc(_run_brief(run))}", cls)
                 add_edge(img_node, nid, dotted=(cls == "planned"))
                 dissect_nodes.append(nid)
                 tool_nodes_created += 1
@@ -387,7 +402,7 @@ def build_process_graph(case_id):
             if has_evtx or evtx_run:
                 evtx_id = _nid("EVTX", dzid, eid, img["id"])
                 cls = _status_class(evtx_run)
-                add_node("P2", evtx_id, f"Dissect extract Windows EVTX<br/>c:/Windows/System32/winevt/Logs/*<br/>{_esc(_run_brief(evtx_run))}", cls)
+                add_node("INGEST", evtx_id, f"Dissect extract Windows EVTX<br/>c:/Windows/System32/winevt/Logs/*<br/>{_esc(_run_brief(evtx_run))}", cls)
                 add_edge(img_node, evtx_id, dotted=(cls == "planned"))
                 evtx_anchor = evtx_id
                 tool_nodes_created += 1
@@ -405,20 +420,22 @@ def build_process_graph(case_id):
             if not _unit_run(dz_runs, eid, "thor-lite"):
                 nid = _nid("OPT", dzid, eid, img["id"], "thor")
                 add_node(
-                    "P2", nid,
+                    "INGEST", nid,
                     f"Optional: {_esc(config.THOR_LABEL)} via LLM/agent only<br/>ephemeral scratch extraction → scan → discard scratch<br/>not automatic; not persisted",
                     "planned",
                 )
                 add_edge(img_node, nid, dotted=True)
 
     if tool_nodes_created == 0:
-        add_node("P2", "TOOLS_PENDING", "Per-evidence forensic tools selected after extraction/classification<br/>Chainsaw / Hayabusa if EVTX · Dissect for images/Windows trees · Plaso · THOR where applicable", "planned")
+        current_group[0] = None
+        add_node("INGEST", "TOOLS_PENDING", "Per-evidence forensic tools selected after extraction/classification<br/>Chainsaw / Hayabusa if EVTX · Dissect for images/Windows trees · Plaso · THOR where applicable", "planned")
         first_anchor = unit_specs[0]["anchor"] if unit_specs else "TIMELINE"
         add_edge(first_anchor, "TOOLS_PENDING", dotted=True)
         add_edge("TOOLS_PENDING", "TIMELINE", dotted=True)
 
-    # ---------------- Phase 3: Correlation / combined evidence ----------------
-    sg("P3", "3. Combined timeline and analysis context")
+    # ---------------- Phase 2: Correlation / combined evidence ----------------
+    current_group[0] = None
+    sg("P3", "2. Combined timeline and analysis context")
     tl_cls = "done" if event_count > 0 else ("running" if any_busy and not analysis_state == "planned" else "planned")
     src_txt = f" · sources: {', '.join(event_sources[:6])}" if event_sources else ""
     add_node("P3", "TIMELINE", f"Combined timeline (DuckDB)<br/>{event_count} events {_esc(src_txt)}<br/>{flagged_count} AI-flagged events", tl_cls)
@@ -428,8 +445,8 @@ def build_process_graph(case_id):
     add_edge("TIMELINE", "CONTEXT", dotted=(event_count == 0))
     for nid in dissect_nodes:
         add_edge(nid, "CONTEXT", dotted=False)
-    # ---------------- Phase 4: Agent investigation ----------------
-    sg("P4", "4. Agent investigation and sessions (chronological)")
+    # ---------------- Phase 3: Agent investigation ----------------
+    sg("P4", "3. Agent investigation and sessions (chronological)")
     agent_tool_nodes = []
 
     def _add_agent_call_node(tool, total, done, errs, pending, first_at, min_step, max_step):
@@ -496,8 +513,8 @@ def build_process_graph(case_id):
     add_edge("TIMELINE", "SESSIONS_BUILD", dotted=(sess_cls == "planned"))
     add_edge("AGENT_LOOP", "SESSIONS_BUILD", dotted=(sess_cls == "planned"))
 
-    # ---------------- Phase 5: Outputs ----------------
-    sg("P5", "5. Outputs")
+    # ---------------- Phase 4: Outputs ----------------
+    sg("P5", "4. Outputs")
     out_tl_cls = "done" if event_count > 0 else "planned"
     add_node("P5", "OUT_TIMELINE", f"Timeline view<br/>{event_count} events · {flagged_count} flagged", out_tl_cls)
     add_edge("TIMELINE", "OUT_TIMELINE", dotted=(out_tl_cls == "planned"))
@@ -519,13 +536,27 @@ def build_process_graph(case_id):
     # ---------------- emit mermaid ----------------
     out = ["flowchart TD"]
     by_class = {}
+
+    def emit_node(nid, label, cls, indent):
+        out.append(f'{indent}{nid}["{label}"]')
+        by_class.setdefault(cls, []).append(nid)
+
     for sg_key, title in subgraphs.items():
         out.append(f'    subgraph {sg_key}["{title}"]')
-        for nsg, nid, label, cls in node_defs:
-            if nsg != sg_key:
-                continue
-            out.append(f'        {nid}["{label}"]')
-            by_class.setdefault(cls, []).append(nid)
+        if sg_key == "INGEST":
+            for group_id, group_title in ingest_groups.items():
+                out.append(f'        subgraph {group_id}["{group_title}"]')
+                for nsg, group, nid, label, cls in node_defs:
+                    if nsg == sg_key and group == group_id:
+                        emit_node(nid, label, cls, "            ")
+                out.append("        end")
+            for nsg, group, nid, label, cls in node_defs:
+                if nsg == sg_key and group is None:
+                    emit_node(nid, label, cls, "        ")
+        else:
+            for nsg, group, nid, label, cls in node_defs:
+                if nsg == sg_key:
+                    emit_node(nid, label, cls, "        ")
         out.append("    end")
     for a, b, dotted in edges:
         out.append(f"    {a} {'-.->' if dotted else '-->'} {b}")

@@ -570,24 +570,17 @@ def case_has_active_writer(case_id, exclude_job_id=None):
     return one(sql + " LIMIT 1", tuple(params)) is not None
 
 
-def claim_eligible_run(resource_class, available_mb, worker_id="tool-worker"):
-    """Atomically claim the oldest queued run in a class that fits available memory."""
+def claim_eligible_run(resource_class, worker_id="tool-worker"):
+    """Atomically claim the oldest queued run in one exact resource class."""
     worker_id = str(worker_id)
     ts = now()
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            rows = conn.execute(
-                "SELECT * FROM runs WHERE status='queued' AND COALESCE(resource_class,'normal')=? ORDER BY id",
+            chosen = conn.execute(
+                "SELECT * FROM runs WHERE status='queued' AND COALESCE(resource_class,'normal')=? ORDER BY id LIMIT 1",
                 (resource_class,),
-            ).fetchall()
-            chosen = None
-            for raw in rows:
-                row = dict(raw)
-                mem = int(row.get("memory_mb") or 0)
-                if mem <= max(0, int(available_mb)):
-                    chosen = row
-                    break
+            ).fetchone()
             if chosen is None:
                 conn.commit()
                 return None

@@ -75,7 +75,7 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 - `/tools` — page listing all registered tools available to the server: availability badge (Docker image present), image, description,
   parameters, memory/CPU/timeout limits, network and evidence-mount flags.
 - **Gentle refreshes:** htmx fragment swaps now preserve page/container scroll, focus/selection, form drafts, and open `<details>`; identical fragments are skipped via `X-DFIR-Fragment-Hash`. Chat/actions/sessions refresh functions preserve message/card scroll and expanded tool/action details. Polls pause while the tab is hidden.
-- `/queue` — live execution dashboard: job-worker occupancy, light/normal tool lanes with memory budget, actual queued/running tool calls and wait reasons, shared LLM gate usage, queued jobs, planned forecast, and collapsible job/tool history;
+- `/queue` — live execution dashboard: job-worker occupancy, three fixed tool queues (light/normal/io-heavy) with slot capacity, actual queued/running tool calls and wait reasons, shared LLM gate usage, queued jobs, planned forecast, and collapsible job/tool history;
   includes a collapsible "Job history" of the last 50 completed/failed jobs. Auto-refreshes (htmx, `show:none`) only while work exists.
   All htmx swaps use `outerHTML show:none focus-scroll:false` so polling never scrolls the page/jumps to the top.
 - `/cases/<id>` — **tabs** persist across case pages (Overview, Evidence, Runs, Sessions, Timeline, Agent log). Header includes an Analyze/Re-analyze/Retry full analysis control with a state hint: auto-analysis enabled, clickable queue after ingest, active analysis disabled, and complete fresh retry after gateway/analysis failure:
@@ -90,11 +90,11 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
   - Case-scoped tables use vendored Tabulator v6.3.1 (no CDN/build) via JSON APIs (`/api/cases`, `/api/cases/<id>/evidence`,
     `/api/cases/<id>/timeline`, `/api/cases/<id>/sessions`), responsive column hiding for laptop widths, server-side paging/sort/filter.
 - `/cases/<id>/process` — **Process tab**: Mermaid flowchart (vendored `static/vendor/mermaid.min.js`, no CDN) generated server-side
-  (`app/process_graph.py`) showing per-evidence units in 5 phase subgraphs: 1. Evidence uploads + archive extraction, 2. Per-evidence
-  ingest tools (tree summaries, Dissect/EVTX extraction, Chainsaw/Hayabusa, Plaso, automatic scoped THOR for applicable non-image
-  evidence, optional THOR scratch path for images), 3. Combined timeline + analysis context joins, 4. Agent investigation (distinct
-  agent/manual tools grouped chronologically), 5. Outputs. Drag to pan, wheel/buttons to zoom, double-click/Reset to fit; nodes styled
-  done/running/planned(dashed)/error/combined and auto-refresh while the pipeline is busy.
+  (`app/process_graph.py`) in 4 phase subgraphs: 1. **Ingest by evidence**, with one nested sub-box per evidence unit containing its
+  source/extraction and tools (tree summaries, Dissect/EVTX extraction, Chainsaw/Hayabusa, Plaso, automatic scoped THOR for applicable
+  non-image evidence, optional THOR scratch path for images), 2. Combined timeline + analysis context joins, 3. Agent investigation
+  (distinct agent/manual tools grouped chronologically), 4. Outputs. Drag to pan, wheel/buttons to zoom, double-click/Reset to fit; nodes
+  styled done/running/planned(dashed)/error/combined and auto-refresh while the pipeline is busy.
 - `/cases/<id>/timeline` — **defaults to AI-flagged** stream view; tabs: AI-flagged / Detections (chainsaw, hayabusa, thor-lite or
   high/critical levels) / All events; filter row: search, host, user, tool dropdown, session time range. **Stream** view groups events by
   UTC day with a time rail, compact badges (tool/level/source/host/user/IP/event), finding highlight, truncated message, and lazy
@@ -129,9 +129,10 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | `DFIR_JOB_HEARTBEAT_SECONDS` | `10` | How often an active job worker renews its lease |
 | `DFIR_MAX_LLM_CONCURRENCY` | `3` | Global cross-process limit on simultaneous in-flight LLM HTTP requests |
 | `DFIR_ACTION_NARRATOR_WORKERS` | `2` | Parallel narrator LLM batches per narration job (shares the global LLM gate) |
-| `DFIR_TOOL_MEMORY_BUDGET_MB` | `4096` | Global memory reservation budget for concurrent Docker tool lanes |
-| `DFIR_OPTIMISTIC_TOOL_MEMORY_MB` | `1024` | Initial light-lane reservation for `duckdb`/`pandas`; OOM/SIGKILL retries once in the normal lane |
-| `DFIR_LIGHT_TOOL_CONCURRENCY` | `4` | Max parallel local read-only tool calls within one agent turn |
+| `DFIR_TOOL_LIGHT_WORKERS` | `2` | Fixed Light queue slots in the single tool-worker process |
+| `DFIR_TOOL_NORMAL_WORKERS` | `1` | Fixed Normal queue slots in the single tool-worker process |
+| `DFIR_TOOL_IO_HEAVY_WORKERS` | `1` | Fixed IO-heavy queue slots (Plaso only) |
+| `DFIR_LIGHT_TOOL_CONCURRENCY` | `4` | Max parallel local read-only tool calls within one agent turn (not Docker queue slots) |
 | `DFIR_TOOL_SUMMARY_ENABLED` | `1` | One-line action/result summary per tool run |
 | `DFIR_TOOL_SUMMARY_MODEL` | `qwen3.8-flash` | Model for tool result one-liners (defaults to `DFIR_LLM_MODEL`) |
 | `DFIR_SESSION_LLM_ENABLED` | `1` | LLM labels/summaries for sessions |
@@ -155,17 +156,21 @@ All LLM paths default to `DFIR_LLM_MODEL` (`qwen3.8-flash`). The separate model 
 environment overrides if a deployment wants a different model for summaries or narration later.
 
 Concurrency model: durable `jobs` run on parallel job workers; jobs enqueue Docker tool calls in the
-`runs` table for a single tool-worker process with separate **light** and **normal** lanes. Light
-container tools are `knowledge`, `cve-research`, `cyberchef`, `db-reader`, and `dissect`; everything else
-is normal. One normal container runs at a time; a light container may run alongside it when
-both fit in `DFIR_TOOL_MEMORY_BUDGET_MB` (~4 GiB default; total 2–3 GiB per normal tool). Local read-only
-tools (`sql_query`, `list_evidence`, `read_artifact`, `read_run_log`) run directly in the job and can run
-in parallel within one LLM turn. `duckdb` and `pandas` optimistically start in the light lane with a
-1 GiB reservation/Docker limit; if the container is OOM-killed (or exits 137), the same run is cleared and
-requeued once in the normal lane at its full manifest memory (2 GiB), without restarting the job. Same-case writer jobs serialize; `chat_turn` remains read-only while
-analysis runs and fails its Docker tool call fast with "case busy" if it would mutate an actively-written
-case. The tool executor keeps one normal container at a time on this host. Test runs use
-`DFIR_TOOL_INLINE=1` only to execute tools synchronously without a separate tool-worker process.
+`runs` table for a single tool-worker process with **three fixed queues** and no borrowing:
+
+- **Light:** `knowledge`, `cve-research`, `cyberchef`, `db-reader`, `duckdb`, `pandas`
+- **Normal:** all Dissect modules (`dissect`, `dissect-fs`, `dissect-bundle`) and all other tools except `plaso`
+- **IO-heavy:** `plaso` only
+
+Each queue claims only its exact `resource_class`, oldest-first; an empty queue leaves its slots idle. Default
+slots are `2 / 1 / 1`; the 40-core deployment can use `DFIR_TOOL_LIGHT_WORKERS=10`,
+`DFIR_TOOL_NORMAL_WORKERS=5`, and `DFIR_TOOL_IO_HEAVY_WORKERS=3`. There is **no global memory budget** and
+no optimistic OOM retry. Each Docker container uses its manifest `memory` as the hard `mem_limit`; exceeding
+it fails the run with an out-of-memory error. Local read-only tools (`sql_query`, `list_evidence`,
+`read_artifact`, `read_run_log`) run directly in the job and can run in parallel within one LLM turn.
+Same-case writer jobs serialize; `chat_turn` remains read-only while analysis runs and fails its Docker tool
+call fast with "case busy" if it would mutate an actively-written case. Test runs use `DFIR_TOOL_INLINE=1`
+only to execute tools synchronously without a separate tool-worker process.
 
 ## Architecture / Layout
 ```
@@ -181,7 +186,7 @@ platform/
     agent.py      LLM loop + tools; findings-aware summary; sessions rebuild at end
     llm.py        OpenAI-compatible client (OpenCode Go headers, retries)
     worker.py     Parallel SQLite job worker (atomic claim, heartbeat, case writer rules)
-    tool_worker.py Tool executor with light/normal lanes and memory budget
+    tool_worker.py Tool executor with fixed light/normal/io-heavy queue slots
     templates/, static/
   tools/<tool>/   Dockerfile + manifest.json (+ scripts); shared eztools, dissect, knowledge images etc.
   tools/knowledge/  build_db.py + data/knowledge.db + README (offline KEV/ATT&CK/NVD build)
@@ -199,7 +204,7 @@ heavy tools require explicit scope. Optional THOR image runs add an ephemeral `/
 |---|---|---|
 | 7z | dfir-tool-7z | archive extraction (auto in ingest); optional `password` parameter for encrypted archives (KAPE/collection archives often use password `infected`, which users may forget to pass) |
 | ripgrep / strings | dfir-tool-ripgrep / strings | content regex search / printable strings |
-| duckdb | dfir-tool-duckdb | SQL over xlsx/csv/tsv/json/parquet/sqlite evidence files as views |
+| duckdb | dfir-tool-duckdb | SQL over xlsx/csv/tsv/json/parquet/sqlite evidence files as views; optional `save_format=csv|parquet` exports the full filtered result as an artifact |
 | pandas | dfir-tool-pandas | custom pandas/numpy script over csv/xlsx/json |
 | db-reader | dfir-tool-db-reader | SQLite schema/list/read-only SELECT |
 | dissect / dissect-bundle | dfir-tool-dissect | single target-query function / curated KAPE bundle of ~19 functions (host, users, applications, services, runkeys, startupinfo, shimcache, userassist, prefetch, recentdocs, powershell history, browser history/downloads, amcache, webserver logs); reads E01/raw disk images directly |

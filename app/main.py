@@ -835,6 +835,54 @@ def _llm_gate_usage():
     return {"used": used, "cap": cap, "free": max(0, cap - used)}
 
 
+TOOL_QUEUE_DEFS = (
+    {
+        "resource_class": "light",
+        "label": "Light",
+        "badge": "light",
+        "description": "knowledge · cve-research · cyberchef · db-reader · duckdb · pandas",
+        "cap_attr": "TOOL_LIGHT_WORKERS",
+        "default_cap": 2,
+    },
+    {
+        "resource_class": "normal",
+        "label": "Normal",
+        "badge": "normal",
+        "description": "all Dissect modules and everything else except plaso",
+        "cap_attr": "TOOL_NORMAL_WORKERS",
+        "default_cap": 1,
+    },
+    {
+        "resource_class": "io-heavy",
+        "label": "IO heavy",
+        "badge": "io-heavy",
+        "description": "plaso only",
+        "cap_attr": "TOOL_IO_HEAVY_WORKERS",
+        "default_cap": 1,
+    },
+)
+TOOL_QUEUE_BY_CLASS = {q["resource_class"]: q for q in TOOL_QUEUE_DEFS}
+
+
+def _queue_class(resource_class):
+    cls = str(resource_class or "normal")
+    return cls if cls in TOOL_QUEUE_BY_CLASS else "normal"
+
+
+def _queue_cap(resource_class):
+    meta = TOOL_QUEUE_BY_CLASS[resource_class]
+    return max(1, int(getattr(config, meta["cap_attr"], meta["default_cap"]) or meta["default_cap"]))
+
+
+def _annotate_run_queue(run):
+    cls = _queue_class(run.get("resource_class"))
+    meta = TOOL_QUEUE_BY_CLASS[cls]
+    run["resource_class"] = cls
+    run["lane_label"] = meta["label"]
+    run["lane_badge"] = meta["badge"]
+    return run
+
+
 def _queue_context():
     running = db.query(
         "SELECT j.*, c.title AS case_title FROM jobs j LEFT JOIN cases c ON c.id=j.case_id "
@@ -862,7 +910,7 @@ def _queue_context():
             "SELECT id, tool, origin, status, started_at, action_summary, dropzone_id, resource_class, memory_mb, worker_id "
             "FROM runs WHERE status='running' AND job_id=? ORDER BY id DESC LIMIT 1", (j["id"],)
         )
-        j["current_run"] = run
+        j["current_run"] = _annotate_run_queue(run) if run else None
         j["current_run_elapsed"] = _elapsed_str(run["started_at"]) if run else ""
         j["current_run_progress"] = _run_progress(j["case_id"], run) if run else None
         j["queued_run"] = None
@@ -888,32 +936,44 @@ def _queue_context():
     running_runs = db.query(run_sql + "WHERE r.status='running' ORDER BY r.id")
     queued_runs = db.query(run_sql + "WHERE r.status='queued' ORDER BY r.id")
     history_runs = db.query(run_sql + "WHERE r.status IN ('done','error','timeout') ORDER BY r.id DESC LIMIT 30")
+    lane_caps = {q["resource_class"]: _queue_cap(q["resource_class"]) for q in TOOL_QUEUE_DEFS}
+    running_by_class = {cls: [] for cls in lane_caps}
+    queued_by_class = {cls: [] for cls in lane_caps}
     for r in running_runs:
         r["elapsed"] = _elapsed_str(r.get("started_at"))
-        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal"
+        _annotate_run_queue(r)
+        running_by_class[r["resource_class"]].append(r)
     for r in history_runs:
         r["duration_label"] = _duration_between(r.get("started_at"), r.get("ended_at"))
-        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal"
-    budget_mb = max(1, int(getattr(config, "TOOL_MEMORY_BUDGET_MB", 4096) or 4096))
-    used_memory_mb = sum(int(r.get("memory_mb") or 0) for r in running_runs)
-    free_memory_mb = max(0, budget_mb - used_memory_mb)
-    light_running = next((r for r in running_runs if r.get("resource_class") == "light"), None)
-    normal_running = next((r for r in running_runs if r.get("resource_class") != "light"), None)
+        _annotate_run_queue(r)
     for r in queued_runs:
-        cls = r.get("resource_class") or "normal"
-        r["lane_label"] = "Light" if cls == "light" else "Normal"
+        _annotate_run_queue(r)
+        cls = r["resource_class"]
+        meta = TOOL_QUEUE_BY_CLASS[cls]
+        queued_by_class[cls].append(r)
         r["queued_elapsed"] = _elapsed_str(r.get("queued_at") or r.get("started_at"))
-        same_lane = light_running if cls == "light" else normal_running
+        running_count = len(running_by_class[cls])
         parent_type = r.get("job_type") or ""
         case_active_writer = active_writers.get(r.get("case_id"))
         if parent_type and parent_type not in db.CASE_WRITER_JOB_TYPES and case_active_writer:
             r["blocked_reason"] = f"case writer job #{case_active_writer['id']} active — will fail fast"
-        elif same_lane:
-            r["blocked_reason"] = f"waiting for {r['lane_label'].lower()} lane (run #{same_lane['id']} running)"
-        elif int(r.get("memory_mb") or 0) > free_memory_mb:
-            r["blocked_reason"] = f"waiting for memory budget ({r.get('memory_mb') or 0} MiB needed, {free_memory_mb} MiB free)"
+        elif running_count >= lane_caps[cls]:
+            r["blocked_reason"] = f"waiting for {meta['label'].lower()} queue ({running_count}/{lane_caps[cls]} running)"
         else:
-            r["blocked_reason"] = "ready for next tool-worker poll"
+            r["blocked_reason"] = f"ready for next {meta['label'].lower()} queue slot"
+
+    lane_states = []
+    for meta in TOOL_QUEUE_DEFS:
+        cls = meta["resource_class"]
+        running_for_lane = running_by_class[cls]
+        lane_states.append({
+            **meta,
+            "cap": lane_caps[cls],
+            "running": running_for_lane,
+            "running_count": len(running_for_lane),
+            "queued_count": len(queued_by_class[cls]),
+            "idle_count": max(0, lane_caps[cls] - len(running_for_lane)),
+        })
 
     queued_by_job = {}
     for r in queued_runs:
@@ -929,11 +989,8 @@ def _queue_context():
         "running_jobs": running, "queued_jobs": queued, "history_jobs": history,
         "tool_queue": tool_queue,
         "running_runs": running_runs, "queued_runs": queued_runs, "history_runs": history_runs,
-        "light_running": light_running, "normal_running": normal_running,
-        "light_queued_count": sum(1 for r in queued_runs if r.get("resource_class") == "light"),
-        "normal_queued_count": sum(1 for r in queued_runs if r.get("resource_class") != "light"),
+        "lane_states": lane_states,
         "job_workers": {"busy": len(running), "cap": job_worker_cap, "idle": max(0, job_worker_cap - len(running))},
-        "tool_memory": {"used": used_memory_mb, "budget": budget_mb, "free": free_memory_mb},
         "llm_gate": _llm_gate_usage(),
         "has_work": bool(running or queued or running_runs or queued_runs),
     }
