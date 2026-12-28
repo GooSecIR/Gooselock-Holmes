@@ -90,10 +90,11 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
   - Case-scoped tables use vendored Tabulator v6.3.1 (no CDN/build) via JSON APIs (`/api/cases`, `/api/cases/<id>/evidence`,
     `/api/cases/<id>/timeline`, `/api/cases/<id>/sessions`), responsive column hiding for laptop widths, server-side paging/sort/filter.
 - `/cases/<id>/process` — **Process tab**: Mermaid flowchart (vendored `static/vendor/mermaid.min.js`, no CDN) generated server-side
-  (`app/process_graph.py`) in 4 phase subgraphs: 1. **Ingest by evidence**, with one nested sub-box per evidence unit containing its
+  (`app/process_graph.py`) in 5 phase subgraphs: 1. **Ingest by evidence**, with one nested sub-box per evidence unit containing its
   source/extraction and tools (tree summaries, Dissect/EVTX extraction, Chainsaw/Hayabusa, Plaso, automatic scoped THOR for applicable
   non-image evidence, optional THOR scratch path for images), 2. Combined timeline + analysis context joins, 3. Agent investigation
-  (distinct agent/manual tools grouped chronologically), 4. Outputs. Drag to pan, wheel/buttons to zoom, double-click/Reset to fit; nodes
+  (distinct agent/manual tools grouped chronologically), 4. **Analysis review and revision** (deterministic coverage scan, reviewer
+  passes, revision budgets, unresolved gaps), 5. Outputs. Drag to pan, wheel/buttons to zoom, double-click/Reset to fit; nodes
   styled done/running/planned(dashed)/error/combined and auto-refresh while the pipeline is busy.
 - `/cases/<id>/timeline` — **defaults to AI-flagged** stream view; tabs: AI-flagged / Detections (chainsaw, hayabusa, thor-lite or
   high/critical levels) / All events; filter row: search, host, user, tool dropdown, session time range. **Stream** view groups events by
@@ -137,6 +138,15 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | `DFIR_TOOL_SUMMARY_MODEL` | `qwen3.8-flash` | Model for tool result one-liners (defaults to `DFIR_LLM_MODEL`) |
 | `DFIR_SESSION_LLM_ENABLED` | `1` | LLM labels/summaries for sessions |
 | `DFIR_AUTO_ANALYZE` | `1` | Default state of the new-case auto-analysis checkbox; if checked, queue `analysis` after ingest succeeds |
+| `DFIR_ANALYSIS_REVIEWER_ENABLED` | `1` | Run deterministic coverage scan + read-only reviewer + revision loop after the main analysis draft |
+| `DFIR_ANALYSIS_REVIEWER_MODEL` | `DFIR_LLM_MODEL` | Model for the reviewer passes |
+| `DFIR_ANALYSIS_REVIEWER_MAX_PASSES` | `3` | Maximum reviewer passes (review → revise → verify; stops early if blocking gap count does not decrease) |
+| `DFIR_ANALYSIS_REVIEWER_MAX_GAPS` | `10` | Maximum reviewer gaps per pass |
+| `DFIR_ANALYSIS_REVIEWER_TOOL_STEPS` | `4` | Read-only reviewer tool steps per pass |
+| `DFIR_ANALYSIS_REVIEWER_REVISION_BASE_STEPS` | `10` | Base revision steps when critical/important gaps exist |
+| `DFIR_ANALYSIS_REVIEWER_REVISION_PER_GAP_STEPS` | `5` | Extra revision steps per critical/important gap |
+| `DFIR_ANALYSIS_REVIEWER_REVISION_MULTI_EVIDENCE_BONUS` | `5` | Extra revision steps when the case has multiple evidence units |
+| `DFIR_ANALYSIS_REVIEWER_REVISION_MAX_STEPS` | `50` | Maximum total revision steps across all reviewer rounds |
 | `DFIR_KNOWLEDGE_AUTO_UPDATE_ON_NEW_CASE` | `1` | Queue a `knowledge_refresh` job when a new case is created |
 | `DFIR_KNOWLEDGE_REFRESH_MAX_AGE_HOURS` | `24` | Only re-download feeds older than this |
 | `DFIR_SESSION_LLM_MODEL` | `qwen3.8-flash` | Model for session labels/summaries (defaults to `DFIR_LLM_MODEL`) |
@@ -172,6 +182,22 @@ Same-case writer jobs serialize; `chat_turn` remains read-only while analysis ru
 call fast with "case busy" if it would mutate an actively-written case. Test runs use `DFIR_TOOL_INLINE=1`
 only to execute tools synchronously without a separate tool-worker process.
 
+Analysis reviewer: after the main analyst produces a draft, a **non-LLM deterministic coverage scan** compares
+findings citations against the case timeline (uncited high-signal events, counts by source/user/IP/date,
+failed-login clusters, and summary entities not present in findings). A **read-only reviewer** then checks the
+coverage report, findings, draft, and evidence/run summary; it may use only `sql_query`, `list_evidence`,
+`read_artifact`, and `read_run_log`, and returns structured `critical`/`important`/`minor` gaps. The reviewer
+must classify every deterministic coverage-checklist key in `coverage_review` as `documented`, `benign`,
+`out_of_scope`, or `missing`; missing/unclassified items become mandatory coverage gaps with stable keys.
+If critical/important gaps exist, the main analyst gets a revision loop whose budget is
+`min(50, 10 + 5 × critical_or_important_gaps + (5 if multiple evidence units))` total steps. Up to three
+reviewer passes run; an additional revision pass stops early when the blocking-gap count does not decrease,
+and previous gaps are supplied to the next pass with stable keys. Minor or unresolved gaps are reported in
+the final summary's **Confidence & gaps**.
+Findings can be corrected with analysis-only `update_finding` and `retract_finding`; retracted findings are
+excluded from active lists, timeline flags, and summaries. Reviewer rounds are recorded in `agent_messages`
+under `/agent-log`. Reviewer failures or invalid JSON fail open and do not fail the analysis.
+
 ## Architecture / Layout
 ```
 platform/
@@ -183,7 +209,8 @@ platform/
     ingest.py     Tier-1: 7z extraction, generic timeline extractors (CSV/TSV/XLSX/JSON/JSONL/tabular AAP, web access logs,
                   text logs, filesystem mtimes), chainsaw/hayabusa/plaso/thor normalization, dissect-bundle, sessions rebuild
     timeline.py   per-case DuckDB events (incl. src_ip), filters, read-only SQL, flagged_map, sessions + LLM enrichment
-    agent.py      LLM loop + tools; findings-aware summary; sessions rebuild at end
+    agent.py      LLM loop + tools; findings-aware summary; revision loop; sessions rebuild at end
+    analysis_review.py Deterministic coverage scan + read-only reviewer + gap/revision helpers
     llm.py        OpenAI-compatible client (OpenCode Go headers, retries)
     worker.py     Parallel SQLite job worker (atomic claim, heartbeat, case writer rules)
     tool_worker.py Tool executor with fixed light/normal/io-heavy queue slots

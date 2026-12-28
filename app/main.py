@@ -231,7 +231,7 @@ def api_cases(request: Request):
     base = (
         "SELECT c.id, c.title, c.status, c.created_at, "
         "(SELECT COUNT(*) FROM dropzones d WHERE d.case_id=c.id) AS dz_count, "
-        "(SELECT COUNT(*) FROM findings f WHERE f.case_id=c.id) AS finding_count, "
+        "(SELECT COUNT(*) FROM findings f WHERE f.case_id=c.id AND COALESCE(f.status,'active')='active') AS finding_count, "
         "(SELECT r.tool FROM runs r WHERE r.case_id=c.id AND r.status='running' ORDER BY r.id DESC LIMIT 1) AS current_tool, "
         "(SELECT r.origin FROM runs r WHERE r.case_id=c.id AND r.status='running' ORDER BY r.id DESC LIMIT 1) AS current_origin, "
         "(SELECT j.type FROM jobs j WHERE j.case_id=c.id AND j.status='running' ORDER BY j.id DESC LIMIT 1) AS active_job "
@@ -1250,7 +1250,10 @@ def case_detail(request: Request, case_id: str, tab: str = "overview", spage: in
             r["params"] = json.loads(r["params_json"] or "{}")
         except Exception:
             r["params"] = {}
-    findings = db.query("SELECT * FROM findings WHERE case_id=? ORDER BY id", (case_id,))
+    findings = db.query(
+        "SELECT * FROM findings WHERE case_id=? AND COALESCE(status,'active')='active' ORDER BY id",
+        (case_id,),
+    )
     for f in findings:
         try:
             f["events"] = json.loads(f["events_json"] or "[]")
@@ -1536,7 +1539,10 @@ def _job_detail_context(job, include_header=True):
         msgs = _job_agent_messages(job)
         job_agent_calls, job_agent_steps = agent_calls.collect_agent_calls(job["case_id"], messages=msgs)
         job_agent_summary = agent_calls.summarize_calls(job_agent_calls)
-    findings_count = db.one("SELECT COUNT(*) AS c FROM findings WHERE case_id=?", (job["case_id"],))["c"]
+    findings_count = db.one(
+        "SELECT COUNT(*) AS c FROM findings WHERE case_id=? AND COALESCE(status,'active')='active'",
+        (job["case_id"],),
+    )["c"]
     ctx = _case_header_context(case) if include_header else {"case": case}
     ctx.update({
         "job": job, "dz": dz, "job_runs": runs, "job_current_run": job_current_run,
@@ -1593,7 +1599,10 @@ def fragment_overview(case_id: str):
     dzs = db.list_dropzones(case_id)
     dropzones = [dict(d) for d in dzs]
     jobs, busy, _active_job, _current_run = _case_status_bits(case)
-    findings = db.query("SELECT * FROM findings WHERE case_id=? ORDER BY id", (case_id,))
+    findings = db.query(
+        "SELECT * FROM findings WHERE case_id=? AND COALESCE(status,'active')='active' ORDER BY id",
+        (case_id,),
+    )
     for f in findings:
         try:
             f["events"] = json.loads(f["events_json"] or "[]")

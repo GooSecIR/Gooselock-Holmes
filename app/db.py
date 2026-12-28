@@ -92,7 +92,10 @@ CREATE TABLE IF NOT EXISTS findings (
     description TEXT NOT NULL DEFAULT '',
     rationale TEXT NOT NULL DEFAULT '',
     events_json TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    retracted_reason TEXT,
+    updated_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS agent_messages (
@@ -219,6 +222,14 @@ def _init_db_unlocked():
                 conn.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
         if "job_id" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN job_id INTEGER")
+        finding_cols = {r[1] for r in conn.execute("PRAGMA table_info(findings)").fetchall()}
+        for col, ddl in (
+            ("status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("retracted_reason", "TEXT"),
+            ("updated_at", "TEXT"),
+        ):
+            if col not in finding_cols:
+                conn.execute(f"ALTER TABLE findings ADD COLUMN {col} {ddl}")
         for col, ddl in (
             ("queued_at", "TEXT"),
             ("resource_class", "TEXT NOT NULL DEFAULT 'normal'"),

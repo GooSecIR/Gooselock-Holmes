@@ -7,7 +7,7 @@
 {% include "_case_tabs.html" %}
 <h2 style="margin-top:18px;">Process graph</h2>
 <div class="muted small" style="margin-bottom:14px;">
-  {{ case.title }} · each evidence unit gets its own ingest box with its extraction/tool nodes, then feeds the combined timeline and analysis context.
+  {{ case.title }} · each evidence unit gets its own ingest box with its extraction/tool nodes, then feeds the combined timeline, analysis, reviewer passes, and final outputs.
   {% if busy %}Live graph — refreshes while the pipeline is active.{% endif %}
 </div>
 
@@ -26,8 +26,8 @@
 <div class="muted small" style="margin-top:10px;">
   Nodes show per-evidence ingest groups (evidence source, extraction and forensic tools), the combined timeline/context joins,
   agent tool calls in first-use order (including in-process SQL/evidence calls and container tool runs, with counts, statuses,
-  step ranges and first timestamp), and final outputs. Tool nodes show run status, duration and run number; planned nodes show
-  steps that will run next.
+  step ranges and first timestamp), deterministic coverage scan, reviewer passes and revision budgets, and final outputs.
+  Tool nodes show run status, duration and run number; planned nodes show steps that will run next.
 </div>
 {% endblock %}
 {% block scripts %}

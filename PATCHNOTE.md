@@ -397,3 +397,21 @@ Live verification:
 - Added optional `save_format=none|csv|parquet` to the `duckdb` tool. `csv` writes the complete filtered query result to `/output/filtered.csv` for pandas; `parquet` writes `/output/filtered.parquet` for DuckDB reuse. `max_rows` limits only the returned preview. Agent/chat prompts now direct large tabular work to `duckdb`/`db-reader`/`sql_query`, with `save_format=csv` when pandas needs a narrowed artifact.
 - Reworked `app/process_graph.py` into 4 phases: **1. Ingest by evidence** (nested `EVG_*` per-evidence subgraphs containing the evidence source, extraction, and tools), 2. Combined timeline/context, 3. Agent investigation/sessions, 4. Outputs. Updated the process page and README accordingly.
 - Tests updated/added for three-queue exact-class isolation, queue page three-queue UI, removed optimistic/budget behavior, DuckDB export/prompt guidance, and nested ingest graph grouping. Verification: `51 passed` in `tests/test_platform.py`.
+
+## 14. Evidence-aware analysis reviewer and finding revision loop
+
+- Added `app/analysis_review.py`:
+  - Deterministic (no-LLM) coverage scan compares active findings' cited `events_json` IDs with timeline event groups. It reports uncited high-signal operations, source-level totals, high-signal event samples, failed-login clusters by IP/user/date, and summary entities not mentioned in findings. Each high-signal uncited operation gets a stable `cov:*` key and sample event IDs as a mandatory coverage checklist.
+  - Read-only reviewer pass uses only `sql_query`, `list_evidence`, `read_artifact`, and `read_run_log`; it cannot run Docker tools or edit findings. It must classify every coverage checklist key as `documented`, `benign`, `out_of_scope`, or `missing`; missing/unclassified keys become mandatory coverage gaps with stable keys. Output is strict JSON with `critical`/`important`/`minor` gaps, capped at 10 regular gaps.
+  - Reviewer failures/invalid JSON fail open; analysis continues to the report writer.
+- Integrated reviewer passes into `agent.run_analysis()`:
+  - Main analyst draft → reviewer pass 1 → optional revision loop → reviewer pass 2 verification; default max 3 passes. Subsequent passes receive previous gaps with stable keys and stop early if the blocking-gap count does not decrease.
+  - Only critical/important gaps trigger revision. Revision budget is `min(50, 10 + 5 × (critical + important) + (5 if multiple evidence units))` total steps across revision rounds.
+  - Revision feedback is appended to the main analyst messages; revision uses the normal tool-enabled loop and stops early on final answer/no tool calls.
+  - Unresolved/minor gaps are passed to the report writer for the final **Confidence & gaps** section.
+  - Reviewer audit rounds are saved in `agent_messages` with `reviewer: true` metadata.
+- Added analysis-only {`update_finding`, `retract_finding`} tools and findings migration columns (`status`, `retracted_reason`, `updated_at`). Active finding queries, timeline flags/dedupe, chat context, process graph, and UI counts now exclude retracted findings.
+- Process graph now shows a fifth phase, **4. Analysis review and revision**: deterministic coverage scan, each reviewer pass with verdict/gap counts, revision budget nodes, and unresolved-gap/error states; Outputs becomes phase 5.
+- Reviewer JSON parsing scans for the first valid JSON object with `verdict`/`gaps`; one repair prompt is attempted before failing open, and reviewer failures are recorded as `reviewer: true` audit messages.
+- Added `tests/test_analysis_review.py` and test env disabling reviewer by default; coverage includes deterministic coverage findings, budget formula, finding edit/retract isolation, no-gap single pass, gap→revision→verify, unresolved gaps in report, invalid JSON fail-open, reviewer tool whitelist, JSON parsing with surrounding prose, and process-graph reviewer/revision nodes.
+- Updated README, `.env.example`, process page text, and analysis prompts. Verification: `63 passed`.

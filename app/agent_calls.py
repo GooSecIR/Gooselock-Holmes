@@ -45,6 +45,10 @@ def _status_and_summary(name, result, raw):
             cols = result.get("columns") or []
             return "done", f"{rc} row(s)" + (f", columns: {', '.join(map(str, cols[:6]))}" if cols else "")
         if "finding_id" in result:
+            if result.get("status") == "retracted":
+                return "done", f"finding #{result.get('finding_id')} retracted"
+            if result.get("updated") is False or name == "update_finding":
+                return "done", f"finding #{result.get('finding_id')} updated"
             return "done", f"finding #{result.get('finding_id')} recorded"
         if "artifact_id" in result and "content" in result:
             return "done", f"artifact #{result.get('artifact_id')} · {len(str(result.get('content') or ''))} chars"
@@ -91,6 +95,12 @@ def _action(name, args, resolved_tool=""):
         return "evidence list" + (" " + " ".join(bits) if bits else "")
     if name == "add_finding":
         return f"[{args.get('severity', 'info')}] {_one_line(args.get('title', ''), 120)}"
+    if name == "update_finding":
+        return f"update finding #{args.get('finding_id')}" + (
+            f": {_one_line(args.get('title', ''), 80)}" if args.get("title") else ""
+        )
+    if name == "retract_finding":
+        return f"retract finding #{args.get('finding_id')}: {_one_line(args.get('reason', ''), 100)}"
     return _one_line(json.dumps(args, ensure_ascii=False, default=str), 150)
 
 

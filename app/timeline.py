@@ -218,7 +218,11 @@ def flagged_map(case_id):
     if not db_path(case_id).exists():
         return {}
     ensure_db(case_id)
-    findings = db.query("SELECT title, rationale, severity, events_json FROM findings WHERE case_id=? ORDER BY id", (case_id,))
+    findings = db.query(
+        "SELECT title, rationale, severity, events_json FROM findings "
+        "WHERE case_id=? AND COALESCE(status,'active')='active' ORDER BY id",
+        (case_id,),
+    )
     parsed = []
     ids = set()
     for f in findings:
@@ -738,7 +742,10 @@ def dedupe_events(case_id):
     if not db_path(case_id).exists():
         return 0
     ensure_db(case_id)
-    findings = db.query("SELECT events_json FROM findings WHERE case_id=?", (case_id,))
+    findings = db.query(
+        "SELECT events_json FROM findings WHERE case_id=? AND COALESCE(status,'active')='active'",
+        (case_id,),
+    )
     flagged_ids = set()
     for f in findings:
         try:

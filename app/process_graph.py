@@ -1,7 +1,8 @@
 """Build a Mermaid flowchart describing the analysis process for a case:
 per-evidence ingest groups (source -> extraction -> forensic tools) -> combined
-timeline/context -> agent loop -> outputs. Nodes reflect actual runs
-(statuses/durations/timestamps) and planned future steps.
+timeline/context -> agent loop -> coverage scan/reviewer/revision -> outputs.
+Nodes reflect actual runs (statuses/durations/timestamps), reviewer rounds, and
+planned future steps.
 """
 import json
 from collections import OrderedDict
@@ -98,9 +99,23 @@ def build_process_graph(case_id):
     runs = db.query("SELECT * FROM runs WHERE case_id=? ORDER BY id", (case_id,))
     jobs = db.query("SELECT * FROM jobs WHERE case_id=? ORDER BY id", (case_id,))
     artifacts = db.query("SELECT * FROM artifacts WHERE case_id=? ORDER BY id", (case_id,))
-    findings = db.query("SELECT * FROM findings WHERE case_id=? ORDER BY id", (case_id,))
+    findings = db.query(
+        "SELECT * FROM findings WHERE case_id=? AND COALESCE(status,'active')='active' ORDER BY id",
+        (case_id,),
+    )
     agent_call_list, agent_steps = agent_calls.collect_agent_calls(case_id)
     agent_call_groups = agent_calls.summarize_calls(agent_call_list)
+    review_records = []
+    for m in db.query(
+        "SELECT extra_json FROM agent_messages WHERE case_id=? AND role='user' ORDER BY id",
+        (case_id,),
+    ):
+        try:
+            extra = json.loads(m.get("extra_json") or "{}")
+        except Exception:
+            extra = {}
+        if isinstance(extra, dict) and extra.get("reviewer"):
+            review_records.append(extra)
     runs_by_id = {r["id"]: r for r in runs}
     run_tools = {r["id"]: r["tool"] for r in runs}
     runs_per_dz = {}
@@ -513,8 +528,53 @@ def build_process_graph(case_id):
     add_edge("TIMELINE", "SESSIONS_BUILD", dotted=(sess_cls == "planned"))
     add_edge("AGENT_LOOP", "SESSIONS_BUILD", dotted=(sess_cls == "planned"))
 
-    # ---------------- Phase 4: Outputs ----------------
-    sg("P5", "4. Outputs")
+    # ---------------- Phase 4: Reviewer and revision ----------------
+    sg("P_REVIEW", "4. Analysis review and revision")
+    review_cls = "done" if review_records else ("running" if analysis_state == "running" else "planned")
+    add_node(
+        "P_REVIEW", "COVERAGE",
+        "Deterministic coverage scan<br/>timeline events vs finding citations",
+        review_cls,
+    )
+    add_edge("AGENT_LOOP", "COVERAGE", dotted=(review_cls == "planned"))
+    last_review_node = "COVERAGE"
+    if review_records:
+        for idx, extra in enumerate(review_records, 1):
+            round_no = int(extra.get("round") or idx)
+            gaps = extra.get("gaps") or []
+            crit = sum(1 for g in gaps if g.get("severity") == "critical")
+            imp = sum(1 for g in gaps if g.get("severity") == "important")
+            minor = sum(1 for g in gaps if g.get("severity") == "minor")
+            verdict = extra.get("verdict") or ("revise" if crit + imp else "ok")
+            nid = _nid("REVIEW", round_no)
+            label = f"Reviewer pass {round_no}<br/>verdict: {_esc(verdict)}"
+            if gaps:
+                label += f" · {len(gaps)} gap(s)"
+            if crit or imp:
+                label += f"<br/>{crit} critical · {imp} important · {minor} minor"
+            if extra.get("unresolved"):
+                label += "<br/>unresolved gaps reported"
+            add_node("P_REVIEW", nid, label, "error" if extra.get("unresolved") else "done")
+            add_edge(last_review_node, nid)
+            last_review_node = nid
+            budget = int(extra.get("revision_budget") or 0)
+            if budget:
+                rid = _nid("REVISION", round_no)
+                add_node("P_REVIEW", rid, f"Analyst revision<br/>up to {budget} total steps", "done")
+                add_edge(nid, rid)
+                last_review_node = rid
+    else:
+        nid = _nid("REVIEW", 1)
+        add_node(
+            "P_REVIEW", nid,
+            "Reviewer pass 1<br/>" + ("pending" if review_cls == "running" else "not recorded"),
+            review_cls,
+        )
+        add_edge(last_review_node, nid)
+        last_review_node = nid
+
+    # ---------------- Phase 5: Outputs ----------------
+    sg("P5", "5. Outputs")
     out_tl_cls = "done" if event_count > 0 else "planned"
     add_node("P5", "OUT_TIMELINE", f"Timeline view<br/>{event_count} events · {flagged_count} flagged", out_tl_cls)
     add_edge("TIMELINE", "OUT_TIMELINE", dotted=(out_tl_cls == "planned"))
@@ -530,7 +590,7 @@ def build_process_graph(case_id):
     add_edge("AGENT_LOOP", "OUT_FINDINGS", dotted=(out_find_cls == "planned"))
     out_sum_cls = "done" if case.get("summary") else ("planned")
     add_node("P5", "OUT_SUMMARY", f"AI summary<br/>{'ready' if case.get('summary') else 'pending'}", out_sum_cls)
-    add_edge("AGENT_LOOP", "OUT_SUMMARY", dotted=(out_sum_cls == "planned"))
+    add_edge(last_review_node, "OUT_SUMMARY", dotted=(out_sum_cls == "planned"))
     add_edge("OUT_FINDINGS", "OUT_SUMMARY", dotted=(out_sum_cls == "planned"))
 
     # ---------------- emit mermaid ----------------

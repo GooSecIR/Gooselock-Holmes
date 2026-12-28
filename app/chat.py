@@ -58,7 +58,7 @@ def _chat_tools():
     tools = []
     for t in agent.TOOLS_SPEC:
         name = ((t.get("function") or {}).get("name") or "")
-        if name == "add_finding":
+        if name in agent.ANALYSIS_ONLY_TOOLS:
             continue
         tools.append(t)
     return tools + CHAT_TOOL_SPEC
@@ -92,7 +92,8 @@ def _summarize_result(name, result):
 
 def _system_prompt(case, dz_list, dz):
     current_findings = db.query(
-        "SELECT title,severity,description FROM findings WHERE case_id=? ORDER BY id", (case["id"],)
+        "SELECT title,severity,description FROM findings "
+        "WHERE case_id=? AND COALESCE(status,'active')='active' ORDER BY id", (case["id"],)
     )
     current_chat_findings = db.query(
         "SELECT title,severity,description FROM chat_findings WHERE case_id=? ORDER BY id", (case["id"],)
@@ -121,7 +122,7 @@ Rules:
 - OCR (`ocr`) is an optional tool for scanned/image PDFs and standalone images; invoke it only when needed (default `eng+deu`, never automatic).
 - {config.THOR_LABEL} is an optional deep scanner (tool id `thor-lite`). Use it when its YARA/Sigma/IOC coverage would help; it is not required and not disfavored. On an image artifact it extracts to ephemeral scratch inside the container and persists only THOR outputs.
 - Only these functions may be called directly: list_evidence, run_tool, sql_query, read_run_log, read_artifact, add_chat_finding. Every catalog tool (knowledge, dissect, cyberchef, etc.) must be run via run_tool(tool=..., params={{...}}).
-- Use `add_chat_finding` sparingly for major confirmed discoveries that the analyst should see on the folder Overview under "Chat findings" (medium/high/critical or important context). Do not record routine observations or duplicate existing findings. Do not use add_finding.
+- Use `add_chat_finding` sparingly for major confirmed discoveries that the analyst should see on the folder Overview under "Chat findings" (medium/high/critical or important context). Do not record routine observations or duplicate existing findings. Do not use add_finding, update_finding, or retract_finding.
 - `sql_query` is read-only over the current case DuckDB database. Besides `events`, the action layer tables are available: `actions`, `action_evidence`, `action_sessions`, `action_session_actions`, `action_narrations`, `action_session_summaries`, and legacy `sessions`, `llm_sessions`, `event_flags`. Query them for action/session context.
 - Be efficient: aim to answer the user's question within roughly 6-10 tool rounds. Stop investigating once you have enough evidence; state confidence/gaps instead of endlessly querying.
 - Answer in concise, readable Markdown. If you run tools, finish with a direct answer to the user (not a full incident report).
@@ -145,8 +146,8 @@ AVAILABLE TOOLS (run via run_tool; use list_evidence to browse artifacts):
 
 def _execute_chat_tool(case_id, dz, chat_id, name, args):
     args = args if isinstance(args, dict) else {}
-    if name == "add_finding":
-        raise ValueError("Use add_chat_finding during chat; add_finding is reserved for full analysis.")
+    if name in agent.ANALYSIS_ONLY_TOOLS:
+        raise ValueError("Use add_chat_finding during chat; main-analysis finding tools are reserved for full analysis.")
     if name == "add_chat_finding":
         title = str(args.get("title") or "").strip() or "Chat finding"
         severity = str(args.get("severity") or "info").lower()
