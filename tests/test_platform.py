@@ -2430,3 +2430,17 @@ def test_existing_cases_migrate_tool_limit_flags_false(tmp_path, monkeypatch):
     row = db.one("SELECT ignore_tool_timeout, disable_tool_memory_limit FROM cases WHERE id='000009'")
     assert row["ignore_tool_timeout"] == 0
     assert row["disable_tool_memory_limit"] == 0
+
+
+def test_plaso_and_thor_wrappers_enforce_manifest_cpu_limits():
+    root = Path(__file__).resolve().parents[1]
+    runner_src = (root / "app/runner.py").read_text()
+    assert 'env["TOOL_CPUS"] = str(cpus)' in runner_src
+    plaso = (root / "tools/plaso/run.sh").read_text()
+    assert "TOOL_CPUS" in plaso
+    assert "--workers" in plaso and "--single_process" in plaso
+    assert "worker_memory_limit" not in plaso and "process_memory_limit" not in plaso
+    thor = (root / "tools/thor-lite/thor_wrap.sh").read_text()
+    assert "TOOL_CPUS" in thor
+    assert "--threads" in thor and "--cpu-limit 100" in thor
+    assert "filtered_args" in thor and "--cpu-limit|--cpulimit|-c" in thor

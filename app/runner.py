@@ -496,6 +496,7 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
             scratch_dir.mkdir(parents=True, exist_ok=True)
             volumes[str(scratch_dir)] = {"bind": "/scratch", "mode": "rw"}
 
+        cpus = float(manifest.get("cpus", config.DEFAULT_CPUS))
         env = {
             "HOME": "/tmp", "TMPDIR": "/tmp", "PYTHONDONTWRITEBYTECODE": "1",
             "LANG": "C.UTF-8", "TOOL_PARAMS_JSON": json.dumps(p, default=str),
@@ -510,6 +511,8 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
                 "THOR_BIN": getattr(config, "THOR_BINARY", ""),
             })
         env.update({str(k): str(v) for k, v in (manifest.get("env") or {}).items()})
+        # Resource policy is enforced by the runner, not tool-specific env.
+        env["TOOL_CPUS"] = str(cpus)
 
         ignore_timeout, disable_mem = _case_tool_limits(case_id)
         stored_memory_mb = int(row.get("memory_mb") or 0)
@@ -529,7 +532,6 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
             except Exception:
                 pass
         memory_label = memory or "unlimited"
-        cpus = float(manifest.get("cpus", config.DEFAULT_CPUS))
         timeout_raw = manifest.get("timeout", config.DEFAULT_TIMEOUT)
         timeout = 0 if (ignore_timeout or timeout_raw in (None, 0, "0", "")) else int(timeout_raw)
         tmpfs_size = manifest.get("tmpfs", "1g")

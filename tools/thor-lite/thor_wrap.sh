@@ -48,6 +48,29 @@ if [ -z "$THOR_BIN" ] || [ ! -x "$THOR_BIN" ]; then
   echo "[thor-wrap] no executable THOR binary found in /opt/thor" >&2
   exit 127
 fi
-echo "[thor-wrap] scanner: ${THOR_LABEL:-THOR} (${THOR_BIN})"
+# Enforce thread/CPU settings from the container CPU limit. Remove any incoming
+# overrides so manifest/caller flags cannot bypass the limit.
+filtered_args=()
+skip_next=0
+for arg in "${args[@]}"; do
+  if [ "$skip_next" = "1" ]; then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    --threads|--cpu-limit|--cpulimit|-c)
+      skip_next=1
+      continue
+      ;;
+    --threads=*|--cpu-limit=*|--cpulimit=*)
+      continue
+      ;;
+  esac
+  filtered_args+=("$arg")
+done
+args=("${filtered_args[@]}")
+THREADS="$(python3 -c 'import math, os; raw = os.environ.get("TOOL_CPUS", "2") or "2"; print(max(1, int(math.ceil(float(raw)))))')"
+args+=(--threads "$THREADS" --cpu-limit 100)
+echo "[thor-wrap] scanner: ${THOR_LABEL:-THOR} (${THOR_BIN}) threads=${THREADS} cpu-limit=100"
 cd /opt/thor
 exec "$THOR_BIN" "${args[@]}"

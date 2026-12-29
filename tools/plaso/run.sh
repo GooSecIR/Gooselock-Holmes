@@ -21,9 +21,18 @@ case "$INPUT_LC" in
     ;;
 esac
 
+# Match Plaso's internal concurrency to the container CPU limit from the manifest.
+# The foreman process accounts for one slot, so 2 CPUs -> 1 worker process.
+CPU_COUNT="$(python3 -c 'import math, os; raw = os.environ.get("TOOL_CPUS", "2") or "2"; print(max(1, int(math.floor(float(raw)))))')"
+if [ "$CPU_COUNT" -le 1 ]; then
+  CONCURRENCY_ARGS=(--single_process)
+else
+  CONCURRENCY_ARGS=(--workers "$((CPU_COUNT - 1))")
+fi
+
 echo "extract" > "${OUT}/_plaso_phase.txt"
 $IOCMD $NICECMD log2timeline.py -q --no_vss --logfile /tmp/log2timeline.log \
-  $PART_ARG \
+  $PART_ARG "${CONCURRENCY_ARGS[@]}" \
   --status_view file --status_view_file "${OUT}/_plaso_extract_status.txt" \
   --status_view_interval 5 \
   --storage_file "${OUT}/plaso.plaso" "${INPUT}" &
