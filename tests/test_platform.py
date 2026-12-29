@@ -347,7 +347,7 @@ def test_web_pages_tabs_and_default_ai_timeline():
     assert "Job workers" in rqueue.text and "Tool execution queues" in rqueue.text and "LLM gate" in rqueue.text
     assert "Queued tool calls" in rqueue.text and "Tool queues" in rqueue.text
     assert "knowledge · cve-research · cyberchef · db-reader · duckdb · pandas" in rqueue.text
-    assert "plaso only" in rqueue.text and "optimistic" not in rqueue.text.lower()
+    assert "plaso · thor-lite" in rqueue.text and "optimistic" not in rqueue.text.lower()
 
 
 def test_table_api_default_filters_and_sorts():
@@ -1711,11 +1711,19 @@ def test_llm_idle_timeout_retries_then_succeeds(monkeypatch):
     timeouts = []
     calls = []
 
-    class FakeResp:
+    class FakeStream:
         status_code = 200
-        text = ""
-        def json(self):
-            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+        headers = {"content-type": "text/event-stream"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def iter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"ok"}}]}'
+            yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'
+            yield "data: [DONE]"
+        def read(self):
+            return b""
 
     class FakeClient:
         def __init__(self, timeout=None):
@@ -1724,22 +1732,23 @@ def test_llm_idle_timeout_retries_then_succeeds(monkeypatch):
             return self
         def __exit__(self, *args):
             pass
-        def post(self, url, headers=None, json=None):
+        def stream(self, method, url, headers=None, json=None):
             calls.append((url, json))
             timeouts.append(self.timeout)
             if len(calls) == 1:
                 raise httpx.ReadTimeout("stalled")
-            return FakeResp()
+            return FakeStream()
 
     monkeypatch.setattr(llm.httpx, "Client", FakeClient)
     res = llm.chat("case-x", [{"role": "user", "content": "hi"}], retries=3, idle_timeout=90)
     assert res["choices"][0]["message"]["content"] == "ok"
     assert len(calls) == 2
     assert timeouts[0].read == 90
+    assert calls[1][1]["stream"] is True
     assert calls[1][1] == calls[0][1]
 
     class AlwaysTimeout(FakeClient):
-        def post(self, url, headers=None, json=None):
+        def stream(self, method, url, headers=None, json=None):
             calls.append((url, json))
             raise httpx.ReadTimeout("stalled")
 
@@ -1748,6 +1757,105 @@ def test_llm_idle_timeout_retries_then_succeeds(monkeypatch):
     with pytest.raises(RuntimeError, match="idle timeout after 90s"):
         llm.chat("case-x", [{"role": "user", "content": "hi"}], retries=2, idle_timeout=90)
     assert len(calls) == 2
+
+
+def test_llm_streaming_assembles_content_and_tool_call_deltas(monkeypatch):
+    from app import llm
+    monkeypatch.setattr(config, "llm_key", lambda: "test-key")
+    seen = {}
+    chunks = [
+        {"choices": [{"delta": {"role": "assistant", "content": "Hel"}}]},
+        {"choices": [{"delta": {"content": "lo"}}]},
+        {"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "call_1", "type": "function",
+            "function": {"name": "sql_query", "arguments": '{"sql":'},
+        }]}}]},
+        {"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "function": {"arguments": ' "SELECT 1"}'},
+        }]}}]},
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"total_tokens": 12}},
+    ]
+    lines = [f"data: {json.dumps(c)}" for c in chunks] + ["data: [DONE]"]
+
+    class StreamResp:
+        status_code = 200
+        headers = {"content-type": "text/event-stream"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+        def iter_lines(self):
+            yield from lines
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+        def stream(self, method, url, headers=None, json=None):
+            seen["payload"] = json
+            return StreamResp()
+
+    monkeypatch.setattr(llm.httpx, "Client", FakeClient)
+    tools = [{"type": "function", "function": {"name": "sql_query", "parameters": {}}}]
+    res = llm.chat("case-x", [{"role": "user", "content": "hi"}], tools=tools, retries=1)
+    assert seen["payload"]["stream"] is True
+    msg = res["choices"][0]["message"]
+    assert msg["content"] == "Hello"
+    tc = msg["tool_calls"][0]
+    assert tc["id"] == "call_1" and tc["function"]["name"] == "sql_query"
+    assert json.loads(tc["function"]["arguments"]) == {"sql": "SELECT 1"}
+    assert res["choices"][0]["finish_reason"] == "tool_calls"
+    assert res["usage"] == {"total_tokens": 12}
+
+
+def test_llm_stream_discards_partial_response_and_retries(monkeypatch):
+    import httpx
+    from app import llm
+    monkeypatch.setattr(config, "llm_key", lambda: "test-key")
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    calls = []
+
+    class BadStream:
+        status_code = 200
+        headers = {"content-type": "text/event-stream"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+        def iter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"PARTIAL"}}]}'
+            raise httpx.ReadTimeout("stalled midstream")
+
+    class GoodStream:
+        status_code = 200
+        headers = {"content-type": "text/event-stream"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+        def iter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"COMPLETE"}}]}'
+            yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'
+            yield "data: [DONE]"
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+        def stream(self, *a, **k):
+            calls.append(1)
+            return BadStream() if len(calls) == 1 else GoodStream()
+
+    monkeypatch.setattr(llm.httpx, "Client", FakeClient)
+    res = llm.chat("case-x", [{"role": "user", "content": "hi"}], retries=2, idle_timeout=90)
+    assert len(calls) == 2
+    assert res["choices"][0]["message"]["content"] == "COMPLETE"
 
 
 def test_case_header_analysis_hints_and_retry_button(monkeypatch):
@@ -1909,9 +2017,10 @@ def test_tool_worker_three_fixed_queues_claim_exact_class():
     from app import tool_worker
     light = {"knowledge", "cve-research", "cyberchef", "db-reader", "duckdb", "pandas"}
     assert {t for t in light if runner.tool_resource_class(t) == "light"} == light
-    for tool in ("dissect", "dissect-fs", "dissect-bundle", "chainsaw", "hayabusa", "thor-lite", "ripgrep", "7z"):
+    for tool in ("dissect", "dissect-fs", "dissect-bundle", "chainsaw", "hayabusa", "ripgrep", "7z"):
         assert runner.tool_resource_class(tool) == "normal", tool
     assert runner.tool_resource_class("plaso") == "io-heavy"
+    assert runner.tool_resource_class("thor-lite") == "io-heavy"
     assert not hasattr(tool_worker, "MemoryBudget")
 
     cid, dz_id = db.create_case("Tool queues", "test")
@@ -1995,11 +2104,17 @@ def test_llm_concurrency_gate_limits_inflight_requests(monkeypatch):
     monkeypatch.setattr(config, "MAX_LLM_CONCURRENCY", 2)
     monkeypatch.setattr(config, "LLM_CONCURRENCY_WAIT", 5)
 
-    class Resp:
+    class StreamResp:
         status_code = 200
-        text = "{}"
-        def json(self):
-            return {"choices": [{"message": {"role": "assistant", "content": "OK"}}]}
+        headers = {"content-type": "text/event-stream"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+        def iter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"OK"}}]}'
+            yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'
+            yield "data: [DONE]"
 
     lock = threading.Lock()
     state = {"active": 0, "max": 0}
@@ -2015,9 +2130,9 @@ def test_llm_concurrency_gate_limits_inflight_requests(monkeypatch):
         def __exit__(self, *a):
             with lock:
                 state["active"] -= 1
-        def post(self, *a, **k):
+        def stream(self, *a, **k):
             time.sleep(0.12)
-            return Resp()
+            return StreamResp()
 
     monkeypatch.setattr(llm.httpx, "Client", FakeClient)
 
@@ -2097,3 +2212,221 @@ def test_duckdb_filtered_export_and_sql_prompt_guidance():
     prompt = agent._system_prompt("ctx")
     assert "save_format=csv" in prompt
     assert "db-reader" in prompt and "sql_query" in prompt
+
+
+def test_chat_warning_before_initial_analysis_complete():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    cid, dz_id = db.create_case("Chat analysis warning", "test")
+    client = TestClient(app)
+    page = client.get(f"/cases/{cid}/chat")
+    assert page.status_code == 200
+    assert 'id="chat-initial-analysis-warning"' in page.text
+    assert 'id="chat-analysis-warning-close"' in page.text
+    assert 'aria-label="Dismiss warning"' in page.text
+    assert "dfir-dismissed-chat-analysis-warning-" in page.text
+    assert "localStorage.setItem(warningKey" in page.text
+    assert "Chat functionality is incomplete." in page.text
+    assert "The initial full analysis has not finished yet" in page.text
+    assert "Run <strong>Analyze</strong> from the case Overview" in page.text
+
+    jid = db.enqueue_job(cid, dz_id, "analysis")
+    page2 = client.get(f"/cases/{cid}/chat")
+    assert "Analysis is currently queued or running" in page2.text
+
+    db.execute("UPDATE jobs SET status='done', started_at=?, ended_at=? WHERE id=?", (db.now(), db.now(), jid))
+    db.update_case(cid, summary="Final summary", status="analyzed")
+    page3 = client.get(f"/cases/{cid}/chat")
+    assert 'id="chat-initial-analysis-warning"' not in page3.text
+    assert "Chat functionality is incomplete." not in page3.text
+
+    cid2, dz2 = db.create_case("Chat failed analysis warning", "test")
+    jid2 = db.enqueue_job(cid2, dz2, "analysis")
+    db.execute("UPDATE jobs SET status='error', started_at=?, ended_at=?, error=? WHERE id=?",
+               (db.now(), db.now(), "LLM failed", jid2))
+    page4 = client.get(f"/cases/{cid2}/chat")
+    assert "The last analysis failed; retry it from the case Overview." in page4.text
+
+
+def test_process_graph_renders_previous_analysis_attempts():
+    from app import process_graph
+    cid, dz_id = db.create_case("Graph attempts", "test")
+    db.update_case(cid, status="analyzing")
+    j1 = db.enqueue_job(cid, dz_id, "analysis")
+    db.execute(
+        "UPDATE jobs SET status='done', started_at=?, ended_at=? WHERE id=?",
+        ("2026-12-28T12:10:00+00:00", "2026-12-28T12:12:30+00:00", j1),
+    )
+    j2 = db.enqueue_job(cid, dz_id, "analysis")
+    db.execute(
+        "UPDATE jobs SET status='running', started_at=? WHERE id=?",
+        ("2026-12-28T12:15:00+00:00", j2),
+    )
+    db.execute(
+        "INSERT INTO analysis_attempts(job_id,case_id,steps,calls_json,findings_json,summary,created_at) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (j1, cid, 7, json.dumps([
+            {"tool": "sql_query", "count": 3},
+            {"tool": "thor-lite", "count": 1},
+        ]), json.dumps([{"severity": "high", "title": "Old finding"}]), "old summary", db.now()),
+    )
+    g = process_graph.build_process_graph(cid)
+    assert "subgraph P4_RUN_" in g
+    assert f"Analysis run #{j1} — done · superseded · 2m30s" in g
+    assert "sql_query ×3" in g and "thor-lite ×1" in g
+    assert "7 steps · 4 tool call(s) · 1 finding(s)" in g
+    assert f"current run #{j2}" in g
+    assert "classDef superseded" in g
+    # The old attempt is connected to the current run, not duplicated as output state.
+    assert f"RUN_{j1}_LOOP -.-> AGENT_LOOP" in g
+
+
+def test_analysis_snapshot_is_persisted_for_retry_history(monkeypatch):
+    from app import agent, jobctx
+    cid, dz_id = db.create_case("Snapshot attempt", "test")
+    jid = db.enqueue_job(cid, dz_id, "analysis")
+    monkeypatch.setattr(config, "SESSION_FREEFORM_AUTO", False)
+
+    def fake_chat(case_id, messages, tools, model=None, max_tokens=8192):
+        if messages and "DFIR report writer" in str(messages[0].get("content", "")):
+            return {"choices": [{"message": {"role": "assistant", "content": "Final summary."}}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Draft."}}]}
+
+    monkeypatch.setattr(agent, "chat", fake_chat)
+    monkeypatch.setattr(agent.timeline, "build_sessions", lambda *a, **k: 0)
+    token = jobctx.current_job_id.set(jid)
+    try:
+        agent.run_analysis(cid, dz_id)
+    finally:
+        jobctx.current_job_id.reset(token)
+    row = db.one("SELECT * FROM analysis_attempts WHERE job_id=?", (jid,))
+    assert row is not None and row["case_id"] == cid
+    assert row["steps"] == 1
+    assert row["summary"] == "Final summary."
+    assert json.loads(row["calls_json"]) == []
+    assert json.loads(row["findings_json"]) == []
+
+
+def test_tool_worker_lane_survives_transient_claim_error(monkeypatch):
+    import sqlite3
+    import threading
+    import time
+    from app import tool_worker
+    monkeypatch.setattr(tool_worker, "CLAIM_RETRY_SECONDS", 0.01)
+    calls = []
+
+    def claim(resource_class, lane_name):
+        calls.append(resource_class)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("unable to open database file")
+        return None
+
+    monkeypatch.setattr(tool_worker, "_claim_lane_run", claim)
+    stop = threading.Event()
+    t = threading.Thread(target=tool_worker.lane_loop, args=("light", "test-lane", stop), daemon=True)
+    t.start()
+    deadline = time.time() + 2.0
+    while len(calls) < 2 and time.time() < deadline:
+        time.sleep(0.02)
+    stop.set()
+    t.join(timeout=2.0)
+    assert len(calls) >= 2
+    assert not t.is_alive()
+
+
+def test_db_connect_retries_transient_open_failure(monkeypatch):
+    import sqlite3
+    from app import db
+    real_connect = db.sqlite3.connect
+    calls = {"n": 0}
+
+    def flaky_connect(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(db, "_DB_CONNECT_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(db.sqlite3, "connect", flaky_connect)
+    row = db.one("SELECT 1 AS value")
+    assert row["value"] == 1
+    assert calls["n"] >= 2
+
+
+def test_worker_safety_manifests_and_timeout_normalization():
+    from app import runner
+    dissect = runner.load_manifest("dissect-fs")
+    thor = runner.load_manifest("thor-lite")
+    assert dissect["timeout"] == 1800
+    assert runner._memory_mb(thor["memory"]) == 3 * 1024
+
+
+def test_new_case_tool_limit_checkboxes_default_and_submit():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    cid_default, _dz = db.create_case("Default limits", "test")
+    default_case = db.get_case(cid_default)
+    assert default_case["ignore_tool_timeout"] == 1
+    assert default_case["disable_tool_memory_limit"] == 1
+    client = TestClient(app)
+    html = client.get("/cases/new").text
+    assert 'id="ignore_tool_timeout" name="ignore_tool_timeout" value="1" checked' in html
+    assert 'id="disable_tool_memory_limit" name="disable_tool_memory_limit" value="1" checked' in html
+    r = client.post("/cases/new", data={
+        "title": "Limits off", "statement": "",
+        "ignore_tool_timeout_submitted": "1",
+        "disable_tool_memory_limit_submitted": "1",
+        "auto_analyze_submitted": "1",
+    }, follow_redirects=False)
+    assert r.status_code in (303, 307)
+    cid_off = r.headers["location"].rstrip("/").split("/")[-1]
+    case_off = db.get_case(cid_off)
+    assert case_off["ignore_tool_timeout"] == 0
+    assert case_off["disable_tool_memory_limit"] == 0
+    from app import runner
+    assert runner._case_tool_limits(cid_default) == (True, True)
+    assert runner._case_tool_limits(cid_off) == (False, False)
+
+
+def test_status_page_shows_tool_worker_heartbeat_and_lanes():
+    import json
+    from fastapi.testclient import TestClient
+    from app.main import app
+    db.set_meta("tool_worker_heartbeat", db.now())
+    db.set_meta("tool_worker_lanes", json.dumps([
+        {"name": "tool-light-1", "resource_class": "light", "slot": 1, "alive": True},
+        {"name": "tool-normal-1", "resource_class": "normal", "slot": 1, "alive": False},
+    ]))
+    client = TestClient(app)
+    page = client.get("/status")
+    assert page.status_code == 200
+    assert 'id="tool-worker-status"' in page.text
+    assert "Tool worker process" in page.text
+    assert "tool-light-1 · light" in page.text
+    assert "tool-normal-1 · normal (dead)" in page.text
+    assert "Read-only worker status." in page.text
+    assert "no restart or container-kill controls" in page.text
+    assert 'id="tool-worker-status"' not in client.get("/queue").text
+    frag = client.get("/status/fragments")
+    assert frag.status_code == 200 and 'id="status-region"' in frag.text
+
+
+def test_existing_cases_migrate_tool_limit_flags_false(tmp_path, monkeypatch):
+    import sqlite3
+    old_db = tmp_path / "old-platform.db"
+    con = sqlite3.connect(old_db)
+    con.execute(
+        "CREATE TABLE cases (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'created', "
+        "summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    con.execute(
+        "INSERT INTO cases(id,title,status,summary,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+        ("000009", "Old case", "analyzed", "old", db.now(), db.now()),
+    )
+    con.commit()
+    con.close()
+    monkeypatch.setattr(config, "DB_PATH", old_db)
+    db.init_db()
+    row = db.one("SELECT ignore_tool_timeout, disable_tool_memory_limit FROM cases WHERE id='000009'")
+    assert row["ignore_tool_timeout"] == 0
+    assert row["disable_tool_memory_limit"] == 0

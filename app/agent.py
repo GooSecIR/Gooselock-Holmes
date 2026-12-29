@@ -1,6 +1,7 @@
 import contextvars
 import json
 import logging
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import analysis_review, config, db, jobctx, llm, runner, timeline
@@ -838,4 +839,33 @@ def run_analysis(case_id, dropzone_id=None, max_steps=None):
         except Exception:
             pass
     db.update_case(case_id, summary=final_summary, status="analyzed")
+    _snapshot_analysis_attempt(case_id, final_summary, steps_used)
     return final_summary
+
+
+def _snapshot_analysis_attempt(case_id, summary, steps_used):
+    """Persist enough per-attempt detail for the process graph to show old analysis runs."""
+    job_id = jobctx.get_current_job_id()
+    if not job_id:
+        return
+    try:
+        from . import agent_calls
+        calls, call_steps = agent_calls.collect_agent_calls(case_id)
+        groups = agent_calls.summarize_calls(calls)
+        rows = db.query(
+            "SELECT id,severity,title FROM findings WHERE case_id=? ORDER BY id",
+            (case_id,),
+        )
+        db.execute(
+            "INSERT INTO analysis_attempts(job_id,case_id,steps,calls_json,findings_json,summary,created_at) "
+            "VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET "
+            "steps=excluded.steps, calls_json=excluded.calls_json, findings_json=excluded.findings_json, "
+            "summary=excluded.summary, created_at=excluded.created_at",
+            (
+                int(job_id), case_id, int(steps_used or call_steps or 0),
+                json.dumps(groups, default=str), json.dumps(rows, default=str),
+                _redact(summary or "")[:20000], db.now(),
+            ),
+        )
+    except Exception:
+        log.warning("failed to snapshot analysis attempt for case %s:\n%s", case_id, traceback.format_exc())

@@ -19,8 +19,32 @@ class RunnerError(Exception):
 
 
 LIGHT_TOOL_NAMES = frozenset({"knowledge", "cve-research", "cyberchef", "db-reader", "duckdb", "pandas"})
-IO_HEAVY_TOOL_NAMES = frozenset({"plaso"})
+IO_HEAVY_TOOL_NAMES = frozenset({"plaso", "thor-lite"})
 LOCAL_LIGHT_TOOLS = frozenset({"list_evidence", "sql_query", "read_artifact", "read_run_log"})
+
+
+def _case_tool_limits(case_id):
+    """Return (ignore_timeout, disable_memory_limit) for a case; both default on."""
+    try:
+        row = db.one(
+            "SELECT ignore_tool_timeout, disable_tool_memory_limit FROM cases WHERE id=?",
+            (case_id,),
+        )
+    except Exception:
+        row = None
+    if not row:
+        return True, True
+
+    def _flag(name):
+        value = row.get(name)
+        if value is None:
+            return True
+        try:
+            return bool(int(value))
+        except Exception:
+            return bool(value)
+
+    return _flag("ignore_tool_timeout"), _flag("disable_tool_memory_limit")
 _CLIENT = None
 _AVAIL_CACHE = {}
 _MANIFEST_CACHE = {}
@@ -368,6 +392,9 @@ def submit_tool(tool, params=None, input_artifact_ids=None, origin="manual", cas
     )
     ts = db.now()
     resource_class, memory_mb = submission_resources(tool, prepared)
+    _ignore_timeout, disable_mem = _case_tool_limits(prepared["case_id"])
+    if disable_mem:
+        memory_mb = 0
     run_id = db.execute(
         "INSERT INTO runs(case_id,dropzone_id,evidence_id,origin,job_id,tool,params_json,inputs_json,"
         "status,started_at,queued_at,resource_class,memory_mb,scope_path) "
@@ -484,11 +511,27 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
             })
         env.update({str(k): str(v) for k, v in (manifest.get("env") or {}).items()})
 
-        run_memory_mb = int(row.get("memory_mb") or 0)
-        memory = f"{run_memory_mb}m" if run_memory_mb > 0 else manifest.get("memory", config.DEFAULT_MEMORY)
+        ignore_timeout, disable_mem = _case_tool_limits(case_id)
+        stored_memory_mb = int(row.get("memory_mb") or 0)
+        manifest_memory_mb = _memory_mb(manifest.get("memory", config.DEFAULT_MEMORY))
+        # Resolve memory from the current manifest at execution time so a queued
+        # run picks up manifest changes before launch. The per-case checkbox can
+        # disable Docker memory caps for every tool, including THOR and Plaso.
+        if disable_mem:
+            run_memory_mb = 0
+            memory = None
+        else:
+            run_memory_mb = manifest_memory_mb or stored_memory_mb
+            memory = f"{run_memory_mb}m" if run_memory_mb > 0 else manifest.get("memory", config.DEFAULT_MEMORY)
+        if run_memory_mb != stored_memory_mb:
+            try:
+                db.execute("UPDATE runs SET memory_mb=? WHERE id=?", (run_memory_mb, int(run_id)))
+            except Exception:
+                pass
+        memory_label = memory or "unlimited"
         cpus = float(manifest.get("cpus", config.DEFAULT_CPUS))
         timeout_raw = manifest.get("timeout", config.DEFAULT_TIMEOUT)
-        timeout = 0 if timeout_raw in (None, 0, "0", "") else int(timeout_raw)
+        timeout = 0 if (ignore_timeout or timeout_raw in (None, 0, "0", "")) else int(timeout_raw)
         tmpfs_size = manifest.get("tmpfs", "1g")
         network_mode = "bridge" if manifest.get("network") == "bridge" else "none"
         cpu_shares = manifest.get("cpu_shares")
@@ -507,7 +550,6 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
             hc = dict(
                 binds=volumes,
                 tmpfs={"/tmp": f"rw,size={tmpfs_size},uid=1000,gid=1000,exec"},
-                mem_limit=memory,
                 nano_cpus=int(cpus * 1e9),
                 network_mode=network_mode,
                 read_only=True,
@@ -516,6 +558,8 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
                 pids_limit=256,
                 shm_size=256 * 1024 * 1024,
             )
+            if memory:
+                hc["mem_limit"] = memory
             if cpu_shares:
                 hc["cpu_shares"] = int(cpu_shares)
             if blkio_weight:
@@ -536,27 +580,35 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
             container = cli.inspect_container(code["Id"])
             cid = code["Id"]
             cli.start(cid)
+            wait_timed_out = False
             try:
                 if timeout > 0:
                     res = cli.wait(cid, timeout=timeout)
                 else:
                     res = cli.wait(cid)
                 exit_code = res.get("StatusCode", 1)
-            except requests.exceptions.ReadTimeout:
-                try:
-                    cli.kill(cid)
-                except DockerException:
-                    pass
+            except requests.exceptions.Timeout:
+                wait_timed_out = True
                 exit_code = 124
                 status = "timeout"
                 error = f"Timed out after {timeout}s"
+            if wait_timed_out:
+                try:
+                    cli.kill(cid)
+                except Exception:
+                    pass
             try:
                 inspected = cli.inspect_container(cid) or {}
                 oom_killed = bool((inspected.get("State") or {}).get("OOMKilled"))
             except Exception:
                 oom_killed = False
-            logs = cli.logs(cid, stdout=True, stderr=True)
-            log_text = logs.decode("utf-8", errors="replace") if isinstance(logs, bytes) else str(logs)
+            try:
+                logs = cli.logs(cid, stdout=True, stderr=True)
+                log_text = logs.decode("utf-8", errors="replace") if isinstance(logs, bytes) else str(logs)
+            except Exception as exc:
+                log_text = f"[runner] failed to read container logs: {exc}"
+                if status != "timeout" and error is None:
+                    error = f"Failed to read container logs: {exc}"
         except ImageNotFound:
             exit_code = None
             status = "error"
@@ -581,7 +633,7 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
         if status == "done" and exit_code not in (0, None):
             status = "error"
             if oom_killed or exit_code == 137:
-                error = f"Out of memory: exceeded container memory limit ({memory})"
+                error = f"Out of memory: exceeded container memory limit ({memory_label})"
             elif not error:
                 error = f"Tool exited with code {exit_code}"
 

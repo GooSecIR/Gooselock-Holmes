@@ -1,0 +1,50 @@
+<div id="status-region" hx-get="/status/fragments" hx-trigger="every 5s" hx-swap="outerHTML show:none focus-scroll:false">
+{% set tw = worker_health.tool_worker if worker_health else None %}
+<div class="queue-summary-grid">
+  <div class="card queue-summary-card">
+    <div class="queue-summary-head"><span>Job workers</span><span class="badge">workflow queue</span></div>
+    <div class="queue-stat">{{ job_workers.busy }}<span>/{{ job_workers.cap }}</span> <small>busy</small></div>
+    <div class="queue-meter"><span style="width: {{ ((job_workers.busy / job_workers.cap) * 100) | round | int }}%"></span></div>
+    <div class="small muted">{{ job_workers.idle }} idle slot{{ "" if job_workers.idle == 1 else "s" }} · see <a href="/queue">Queue</a> for active jobs</div>
+  </div>
+  <div class="card queue-summary-card">
+    <div class="queue-summary-head"><span>Tool worker</span><span class="badge {{ 'ready' if tw and tw.alive else 'error' }}">{{ 'alive' if tw and tw.alive else 'offline' }}</span></div>
+    <div class="queue-stat">{{ running_runs|length }}<span>/{{ lane_states|sum(attribute='cap') }}</span> <small>tool slots busy</small></div>
+    <div class="queue-meter"><span style="width: {{ ((running_runs|length / lane_states|sum(attribute='cap')) * 100) | round | int }}%"></span></div>
+    <div class="small muted">{{ queued_runs|length }} tool run{{ "" if queued_runs|length == 1 else "s" }} queued · {{ running_jobs|length }} job{{ "" if running_jobs|length == 1 else "s" }} running</div>
+  </div>
+  <div class="card queue-summary-card">
+    <div class="queue-summary-head"><span>LLM gate</span><span class="badge">global cap</span></div>
+    <div class="queue-stat">{{ llm_gate.used }}<span>/{{ llm_gate.cap }}</span> <small>in flight</small></div>
+    <div class="queue-meter"><span style="width: {{ ((llm_gate.used / llm_gate.cap) * 100) | round | int }}%"></span></div>
+    <div class="small muted">{{ llm_gate.free }} slot{{ "" if llm_gate.free == 1 else "s" }} free · shared by agent, narrator &amp; summaries</div>
+  </div>
+</div>
+
+{% if tw %}
+<div class="card worker-status-card" id="tool-worker-status" style="padding:10px 14px; margin-bottom:14px;">
+  <div class="queue-summary-head" style="margin-bottom:6px;">
+    <span>Tool worker process</span>
+    <span class="badge {{ 'ready' if tw.alive else 'error' }}">{{ 'alive' if tw.alive else 'offline' }}{% if not tw.heartbeat %} · no heartbeat{% endif %}</span>
+  </div>
+  <div class="small muted">
+    {% if tw.heartbeat %}
+      Last heartbeat {{ tw.heartbeat }}{% if tw.age_label %} ({{ tw.age_label }} ago){% endif %} · marked offline after {{ tw.stale_seconds }}s
+    {% else %}
+      No heartbeat recorded yet (worker not started or cannot reach the database).
+    {% endif %}
+  </div>
+  <div class="small" style="margin-top:8px; display:flex; gap:6px; flex-wrap:wrap;">
+    {% if tw.lanes %}
+      {% for lane in tw.lanes %}
+      <span class="badge {{ 'ready' if tw.alive and lane.alive else 'error' }}">{{ lane.name }} · {{ lane.resource_class }}{% if not lane.alive %} (dead){% endif %}</span>
+      {% endfor %}
+    {% else %}
+      <span class="muted">No lane status reported.</span>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
+<div class="muted small">Read-only worker status. No restart or container-kill controls here. Queue details are on <a href="/queue">Queue</a>.</div>
+</div>

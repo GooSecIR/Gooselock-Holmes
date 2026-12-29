@@ -848,7 +848,7 @@ TOOL_QUEUE_DEFS = (
         "resource_class": "normal",
         "label": "Normal",
         "badge": "normal",
-        "description": "all Dissect modules and everything else except plaso",
+        "description": "all Dissect modules and everything else except plaso and thor-lite",
         "cap_attr": "TOOL_NORMAL_WORKERS",
         "default_cap": 1,
     },
@@ -856,7 +856,7 @@ TOOL_QUEUE_DEFS = (
         "resource_class": "io-heavy",
         "label": "IO heavy",
         "badge": "io-heavy",
-        "description": "plaso only",
+        "description": "plaso · thor-lite",
         "cap_attr": "TOOL_IO_HEAVY_WORKERS",
         "default_cap": 1,
     },
@@ -881,6 +881,35 @@ def _annotate_run_queue(run):
     run["lane_label"] = meta["label"]
     run["lane_badge"] = meta["badge"]
     return run
+
+
+def _tool_worker_health():
+    hb = db.get_meta("tool_worker_heartbeat")
+    lanes = []
+    try:
+        lanes = json.loads(db.get_meta("tool_worker_lanes") or "[]")
+        if not isinstance(lanes, list):
+            lanes = []
+    except Exception:
+        lanes = []
+    stale_seconds = max(5, int(getattr(config, "TOOL_WORKER_STALE_SECONDS", 20) or 20))
+    age_seconds = None
+    if hb:
+        try:
+            hb_dt = datetime.fromisoformat(str(hb).replace("Z", "+00:00"))
+            if hb_dt.tzinfo is None:
+                hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+            age_seconds = max(0.0, (datetime.now(timezone.utc) - hb_dt).total_seconds())
+        except Exception:
+            age_seconds = None
+    return {
+        "heartbeat": hb,
+        "age_seconds": age_seconds,
+        "age_label": _elapsed_str(hb) if hb else "",
+        "alive": bool(hb and age_seconds is not None and age_seconds <= stale_seconds),
+        "lanes": lanes,
+        "stale_seconds": stale_seconds,
+    }
 
 
 def _queue_context():
@@ -992,6 +1021,7 @@ def _queue_context():
         "lane_states": lane_states,
         "job_workers": {"busy": len(running), "cap": job_worker_cap, "idle": max(0, job_worker_cap - len(running))},
         "llm_gate": _llm_gate_usage(),
+        "worker_health": {"tool_worker": _tool_worker_health()},
         "has_work": bool(running or queued or running_runs or queued_runs),
     }
 
@@ -1003,6 +1033,16 @@ def queue_page(request: Request):
 @app.get("/queue/fragments", response_class=HTMLResponse)
 def queue_fragment(request: Request):
     return _render_fragment("_queue_region.html", _queue_context())
+
+
+@app.get("/status", response_class=HTMLResponse)
+def status_page(request: Request):
+    return templates.TemplateResponse(request, "status.html", _queue_context())
+
+
+@app.get("/status/fragments", response_class=HTMLResponse)
+def status_fragment(request: Request):
+    return _render_fragment("_status_region.html", _queue_context())
 
 
 @app.get("/tools", response_class=HTMLResponse)
@@ -1129,6 +1169,8 @@ def new_case_page(request: Request):
     return templates.TemplateResponse(request, "new_case.html", {
         "auto_analyze": getattr(config, "AUTO_ANALYZE", True),
         "analysis_max_steps": config.suggested_analysis_steps(1),
+        "ignore_tool_timeout": True,
+        "disable_tool_memory_limit": True,
     })
 
 
@@ -1140,6 +1182,10 @@ def create_case_route(
     staged_upload_ids: str = Form(default=""),
     auto_analyze: str | None = Form(default=None),
     auto_analyze_submitted: str | None = Form(default=None),
+    ignore_tool_timeout: str | None = Form(default=None),
+    ignore_tool_timeout_submitted: str | None = Form(default=None),
+    disable_tool_memory_limit: str | None = Form(default=None),
+    disable_tool_memory_limit_submitted: str | None = Form(default=None),
     analysis_max_steps: str | None = Form(default=None),
 ):
     staged_entries = []
@@ -1157,7 +1203,19 @@ def create_case_route(
     except Exception:
         analysis_max_steps = config.suggested_analysis_steps(upload_count)
     analysis_max_steps = max(1, min(1000, int(analysis_max_steps)))
-    case_id, dz_id = db.create_case(title, statement, analysis_max_steps=analysis_max_steps)
+    if ignore_tool_timeout_submitted is not None:
+        ignore_timeout_on = str(ignore_tool_timeout or "").strip().lower() in ("1", "true", "yes", "on")
+    else:
+        ignore_timeout_on = True
+    if disable_tool_memory_limit_submitted is not None:
+        disable_memory_on = str(disable_tool_memory_limit or "").strip().lower() in ("1", "true", "yes", "on")
+    else:
+        disable_memory_on = True
+    case_id, dz_id = db.create_case(
+        title, statement, analysis_max_steps=analysis_max_steps,
+        ignore_tool_timeout=ignore_timeout_on,
+        disable_tool_memory_limit=disable_memory_on,
+    )
     dz = db.get_dropzone(dz_id)
     dz_dir = db.dropzone_dir(case_id, dz["name"])
     ev = dz_dir / "evidence"

@@ -415,3 +415,10 @@ Live verification:
 - Reviewer JSON parsing scans for the first valid JSON object with `verdict`/`gaps`; one repair prompt is attempted before failing open, and reviewer failures are recorded as `reviewer: true` audit messages.
 - Added `tests/test_analysis_review.py` and test env disabling reviewer by default; coverage includes deterministic coverage findings, budget formula, finding edit/retract isolation, no-gap single pass, gap→revision→verify, unresolved gaps in report, invalid JSON fail-open, reviewer tool whitelist, JSON parsing with surrounding prose, and process-graph reviewer/revision nodes.
 - Updated README, `.env.example`, process page text, and analysis prompts. Verification: `63 passed`.
+
+## 15. Streaming LLM completions
+
+- `app/llm.py:chat()` now sends `"stream": true` by default (`DFIR_LLM_STREAM=1`) and consumes SSE chunks with `httpx.Client.stream(...)`.
+- Reassembles `delta.content` and indexed `delta.tool_calls` fragments into the existing non-streaming response shape (`choices[0].message.content`, `message.tool_calls`, `finish_reason`, optional `usage`), so all callers remain unchanged.
+- Streaming idle timeout is per-chunk (`read` timeout resets on each chunk); a separate wall-clock total timeout is enforced while consuming the stream. Mid-stream stalls/disconnects/incomplete streams discard partial output and retry the full request from scratch.
+- Supports `DFIR_LLM_STREAM=0` fallback to the previous non-streaming POST path; updated tests for SSE content/tool-call assembly, midstream retry discard, timeout retry, and concurrency gate. Verification: `65 passed`.

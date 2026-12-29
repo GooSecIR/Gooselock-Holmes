@@ -123,8 +123,9 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | `DFIR_LLM_SUMMARY_MODEL` | `qwen3.8-flash` | Final case summary model (defaults to `DFIR_LLM_MODEL`) |
 | `DFIR_LLM_BASE_URL` | `https://opencode.ai/inference/go/openai/v1` | OpenAI-compatible endpoint (later vLLM/Spark) |
 | `DFIR_LLM_MAX_STEPS` | `45` | Default case LLM analysis step budget; overridable per case at creation |
-| `DFIR_LLM_IDLE_TIMEOUT` | `90` | Retry an LLM request when no response/tokens arrive for this many seconds |
+| `DFIR_LLM_IDLE_TIMEOUT` | `90` | Retry an LLM request when no response/chunk arrives for this many seconds |
 | `DFIR_LLM_MAX_RETRIES` | `3` | Maximum attempts per LLM request on idle timeout/transient HTTP errors |
+| `DFIR_LLM_STREAM` | `1` | Use SSE streaming for `/chat/completions`; reassembles content/tool-call deltas into the normal response shape |
 | `DFIR_JOB_WORKERS` | `3` | Number of parallel durable workflow/job workers started by `start.sh` |
 | `DFIR_JOB_LEASE_SECONDS` | `90` | Job worker lease; stale jobs are recovered only after lease expiry |
 | `DFIR_JOB_HEARTBEAT_SECONDS` | `10` | How often an active job worker renews its lease |
@@ -132,7 +133,7 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | `DFIR_ACTION_NARRATOR_WORKERS` | `2` | Parallel narrator LLM batches per narration job (shares the global LLM gate) |
 | `DFIR_TOOL_LIGHT_WORKERS` | `2` | Fixed Light queue slots in the single tool-worker process |
 | `DFIR_TOOL_NORMAL_WORKERS` | `1` | Fixed Normal queue slots in the single tool-worker process |
-| `DFIR_TOOL_IO_HEAVY_WORKERS` | `1` | Fixed IO-heavy queue slots (Plaso only) |
+| `DFIR_TOOL_IO_HEAVY_WORKERS` | `1` | Fixed IO-heavy queue slots (Plaso + THOR); raise to 2 to let both run concurrently |
 | `DFIR_LIGHT_TOOL_CONCURRENCY` | `4` | Max parallel local read-only tool calls within one agent turn (not Docker queue slots) |
 | `DFIR_TOOL_SUMMARY_ENABLED` | `1` | One-line action/result summary per tool run |
 | `DFIR_TOOL_SUMMARY_MODEL` | `qwen3.8-flash` | Model for tool result one-liners (defaults to `DFIR_LLM_MODEL`) |
@@ -169,14 +170,14 @@ Concurrency model: durable `jobs` run on parallel job workers; jobs enqueue Dock
 `runs` table for a single tool-worker process with **three fixed queues** and no borrowing:
 
 - **Light:** `knowledge`, `cve-research`, `cyberchef`, `db-reader`, `duckdb`, `pandas`
-- **Normal:** all Dissect modules (`dissect`, `dissect-fs`, `dissect-bundle`) and all other tools except `plaso`
-- **IO-heavy:** `plaso` only
+- **Normal:** all Dissect modules (`dissect`, `dissect-fs`, `dissect-bundle`) and all other tools except `plaso` and `thor-lite`
+- **IO-heavy:** `plaso` and `thor-lite`
 
 Each queue claims only its exact `resource_class`, oldest-first; an empty queue leaves its slots idle. Default
-slots are `2 / 1 / 1`; the 40-core deployment can use `DFIR_TOOL_LIGHT_WORKERS=10`,
+slots are `2 / 1 / 1`; set `DFIR_TOOL_IO_HEAVY_WORKERS=2` on a large-memory host to let THOR and Plaso coexist, and the 40-core deployment can use `DFIR_TOOL_LIGHT_WORKERS=10`,
 `DFIR_TOOL_NORMAL_WORKERS=5`, and `DFIR_TOOL_IO_HEAVY_WORKERS=3`. There is **no global memory budget** and
-no optimistic OOM retry. Each Docker container uses its manifest `memory` as the hard `mem_limit`; exceeding
-it fails the run with an out-of-memory error. Local read-only tools (`sql_query`, `list_evidence`,
+no optimistic OOM retry. By default, container memory limits use each manifest `memory` as the hard `mem_limit`; exceeding
+it fails the run with an out-of-memory error. The per-case New Case checkboxes can instead ignore timeouts and disable Docker memory limits for all tools (including THOR and Plaso) on large-memory hosts. Local read-only tools (`sql_query`, `list_evidence`,
 `read_artifact`, `read_run_log`) run directly in the job and can run in parallel within one LLM turn.
 Same-case writer jobs serialize; `chat_turn` remains read-only while analysis runs and fails its Docker tool
 call fast with "case busy" if it would mutate an actively-written case. Test runs use `DFIR_TOOL_INLINE=1`
@@ -211,7 +212,7 @@ platform/
     timeline.py   per-case DuckDB events (incl. src_ip), filters, read-only SQL, flagged_map, sessions + LLM enrichment
     agent.py      LLM loop + tools; findings-aware summary; revision loop; sessions rebuild at end
     analysis_review.py Deterministic coverage scan + read-only reviewer + gap/revision helpers
-    llm.py        OpenAI-compatible client (OpenCode Go headers, retries)
+    llm.py        OpenAI-compatible streaming client (SSE reassembly, OpenCode Go headers, per-chunk idle timeout, retries)
     worker.py     Parallel SQLite job worker (atomic claim, heartbeat, case writer rules)
     tool_worker.py Tool executor with fixed light/normal/io-heavy queue slots
     templates/, static/

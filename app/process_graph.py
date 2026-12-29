@@ -6,6 +6,7 @@ planned future steps.
 """
 import json
 from collections import OrderedDict
+from datetime import datetime, timezone
 
 from . import agent_calls, config, db, timeline
 
@@ -70,6 +71,19 @@ def _dur(d):
     if d >= 60:
         return f"{int(d // 60)}m{int(d % 60):02d}s"
     return f"{d:.1f}s"
+
+
+def _duration_between(start, end):
+    try:
+        s = datetime.fromisoformat(str(start or "").replace("Z", "+00:00"))
+        e = datetime.fromisoformat(str(end or "").replace("Z", "+00:00"))
+        if s.tzinfo is None:
+            s = s.replace(tzinfo=timezone.utc)
+        if e.tzinfo is None:
+            e = e.replace(tzinfo=timezone.utc)
+        return max(0.0, (e - s).total_seconds())
+    except Exception:
+        return 0.0
 
 
 def _run_brief(run):
@@ -148,6 +162,11 @@ def build_process_graph(case_id):
 
     analysis_jobs = [j for j in jobs if j["type"] == "analysis"]
     latest_analysis = analysis_jobs[-1] if analysis_jobs else None
+    try:
+        attempt_rows = db.query("SELECT * FROM analysis_attempts WHERE case_id=?", (case_id,))
+    except Exception:
+        attempt_rows = []
+    attempts_by_job = {int(r["job_id"]): r for r in attempt_rows if r.get("job_id") is not None}
     if case["status"] == "analyzed" and (not latest_analysis or latest_analysis["status"] == "done"):
         analysis_state = "done"
     elif latest_analysis and latest_analysis["status"] == "running":
@@ -461,7 +480,88 @@ def build_process_graph(case_id):
     for nid in dissect_nodes:
         add_edge(nid, "CONTEXT", dotted=False)
     # ---------------- Phase 3: Agent investigation ----------------
-    sg("P4", "3. Agent investigation and sessions (chronological)")
+    historical_jobs = analysis_jobs[:-1] if len(analysis_jobs) > 1 else []
+    historical_nodes = []
+    for idx, old_job in enumerate(historical_jobs, start=1):
+        old_id = old_job.get("id")
+        hist_key = _nid("P4_RUN", old_id)
+        status = str(old_job.get("status") or "unknown")
+        status_txt = {
+            "done": "done · superseded",
+            "error": "failed · superseded",
+            "running": "running · superseded",
+            "queued": "queued · superseded",
+        }.get(status, f"{status} · superseded")
+        dur = _duration_between(old_job.get("started_at"), old_job.get("ended_at"))
+        dur_txt = f" · {_dur(dur)}" if dur else ""
+        sg(hist_key, f"3.{idx} Analysis run #{old_id} — {status_txt}{dur_txt}")
+        attempt = attempts_by_job.get(int(old_id)) if old_id is not None else None
+        groups = []
+        steps = None
+        findings_count = None
+        if attempt:
+            try:
+                groups = json.loads(attempt.get("calls_json") or "[]")
+            except Exception:
+                groups = []
+            try:
+                steps = int(attempt.get("steps") or 0) or None
+            except Exception:
+                steps = None
+            try:
+                findings_count = len(json.loads(attempt.get("findings_json") or "[]"))
+            except Exception:
+                findings_count = None
+        if not groups:
+            old_runs = [r for r in runs if r.get("job_id") == old_id]
+            grouped = OrderedDict()
+            for r in old_runs:
+                g = grouped.setdefault(r.get("tool") or "tool", {"tool": r.get("tool") or "tool", "count": 0, "done": 0, "error": 0, "pending": 0})
+                g["count"] += 1
+                st = r.get("status")
+                if st == "done":
+                    g["done"] += 1
+                elif st == "error":
+                    g["error"] += 1
+                elif st == "running":
+                    g["pending"] += 1
+            groups = list(grouped.values())
+        call_bits = []
+        if steps:
+            call_bits.append(f"{steps} steps")
+        if groups:
+            call_bits.append(f"{sum(int(g.get('count') or 0) for g in groups)} tool call(s)")
+        if findings_count is not None:
+            call_bits.append(f"{findings_count} finding(s)")
+        call_txt = " · ".join(call_bits) or "full agent log not archived"
+        loop_id = _nid("RUN", old_id, "LOOP")
+        add_node(
+            hist_key, loop_id,
+            f"LLM analyst loop<br/>{_esc(status_txt)} · {_esc(_ts_short(old_job.get('started_at')))} UTC<br/>{_esc(call_txt)}",
+            "superseded",
+        )
+        tool_parts = []
+        for g in groups[:6]:
+            tool = g.get("tool") or g.get("name") or "?"
+            count = g.get("count")
+            if count is not None:
+                tool_parts.append(f"{tool} ×{count}")
+        tools_id = None
+        if tool_parts:
+            tools_id = _nid("RUN", old_id, "TOOLS")
+            add_node(hist_key, tools_id, "Tool calls<br/>" + _esc(" · ".join(tool_parts)), "superseded")
+            add_edge(loop_id, tools_id)
+        add_edge("CONTEXT", loop_id, dotted=True)
+        historical_nodes.append((loop_id, tools_id))
+
+    for idx, (loop_id, _tools_id) in enumerate(historical_nodes):
+        next_target = historical_nodes[idx + 1][0] if idx + 1 < len(historical_nodes) else "AGENT_LOOP"
+        add_edge(loop_id, next_target, dotted=True)
+
+    current_title = "3. Agent investigation and sessions (chronological)"
+    if len(analysis_jobs) > 1 and latest_analysis:
+        current_title = f"3. Agent investigation and sessions — current run #{latest_analysis.get('id')}"
+    sg("P4", current_title)
     agent_tool_nodes = []
 
     def _add_agent_call_node(tool, total, done, errs, pending, first_at, min_step, max_step):
@@ -626,6 +726,7 @@ def build_process_graph(case_id):
         "    classDef running fill:#DEEBFF,stroke:#0747A6,color:#172b4d;",
         "    classDef planned fill:#F4F5F7,stroke:#8993A4,stroke-dasharray:4 3,color:#42526E;",
         "    classDef error fill:#FFEBE6,stroke:#BF2600,color:#172b4d;",
+        "    classDef superseded fill:#F4F5F7,stroke:#8993A4,stroke-dasharray:4 3,color:#42526E;",
         "    classDef join fill:#EAE6FF,stroke:#403294,color:#172b4d;",
     ])
     for cls, ids in by_class.items():

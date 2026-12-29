@@ -512,6 +512,10 @@ details > summary { cursor: pointer; }
 .chat-composer { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid #ebecf0; align-items: flex-end; }
 .chat-composer textarea { flex: 1; min-height: 48px; max-height: 180px; resize: vertical; padding: 8px 10px; border: 1px solid #c1c7d0; border-radius: 4px; font: inherit; }
 .chat-hint { padding: 0 12px 9px; }
+.chat-warning { position: relative; margin: 10px 12px 0; padding: 8px 30px 8px 10px; border: 1px solid #ff991f; border-radius: 4px; background: #fffae6; color: #7a4e00; font-size: 12.5px; line-height: 1.45; }
+.chat-warning strong { color: #974f0c; }
+.chat-warning-close { position: absolute; top: 4px; right: 5px; border: 0; background: transparent; color: #7a4e00; cursor: pointer; font-size: 18px; line-height: 1; padding: 2px 5px; }
+.chat-warning-close:hover { color: #172b4d; }
 .chat-empty { margin: auto; text-align: center; padding: 20px; }
 .chat-suggestions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; margin-top: 10px; }
 .chat-suggestion { font-size: 12px; }

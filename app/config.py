@@ -26,6 +26,7 @@ LLM_USER_AGENT = os.environ.get("DFIR_LLM_USER_AGENT", "dfir-agent/1.0")
 LLM_MAX_STEPS = int(os.environ.get("DFIR_LLM_MAX_STEPS", "45"))
 LLM_IDLE_TIMEOUT = float(os.environ.get("DFIR_LLM_IDLE_TIMEOUT", "90"))
 LLM_MAX_RETRIES = int(os.environ.get("DFIR_LLM_MAX_RETRIES", "3"))
+LLM_STREAM = os.environ.get("DFIR_LLM_STREAM", "1").strip().lower() in ("1", "true", "yes", "on")
 
 ANALYSIS_STEPS_BASE = 35
 ANALYSIS_STEPS_PER_EVIDENCE = 10
@@ -117,6 +118,8 @@ TOOL_LIGHT_WORKERS = max(1, int(os.environ.get("DFIR_TOOL_LIGHT_WORKERS", "2")))
 TOOL_NORMAL_WORKERS = max(1, int(os.environ.get("DFIR_TOOL_NORMAL_WORKERS", "1")))
 TOOL_IO_HEAVY_WORKERS = max(1, int(os.environ.get("DFIR_TOOL_IO_HEAVY_WORKERS", "1")))
 LIGHT_TOOL_CONCURRENCY = int(os.environ.get("DFIR_LIGHT_TOOL_CONCURRENCY", "4"))
+TOOL_WORKER_HEARTBEAT_SECONDS = max(1, int(os.environ.get("DFIR_TOOL_WORKER_HEARTBEAT_SECONDS", "5")))
+TOOL_WORKER_STALE_SECONDS = max(5, int(os.environ.get("DFIR_TOOL_WORKER_STALE_SECONDS", "20")))
 MAX_LLM_CONCURRENCY = max(1, int(os.environ.get("DFIR_MAX_LLM_CONCURRENCY", "3")))
 LLM_CONCURRENCY_WAIT = float(os.environ.get("DFIR_LLM_CONCURRENCY_WAIT", "300"))
 TOOL_SUMMARY_LLM_WAIT = float(os.environ.get("DFIR_TOOL_SUMMARY_LLM_WAIT", "5"))

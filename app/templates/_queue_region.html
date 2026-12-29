@@ -62,7 +62,7 @@
         <strong class="mono">{{ j.queued_run.tool }}</strong>
         <span class="badge {{ j.queued_run.lane_badge }}">{{ j.queued_run.lane_label }}</span>
         <span class="muted">run <a href="/runs/{{ j.queued_run.id }}">#{{ j.queued_run.id }}</a></span>
-        <span class="muted">· {{ j.queued_run.memory_mb or 0 }} MiB · queued {{ j.queued_run.queued_at or j.queued_run.started_at or "—" }} (waiting {{ j.queued_run.queued_elapsed }})</span>
+        <span class="muted">· {{ (j.queued_run.memory_mb ~ ' MiB') if j.queued_run.memory_mb else 'unlimited' }} · queued {{ j.queued_run.queued_at or j.queued_run.started_at or "—" }} (waiting {{ j.queued_run.queued_elapsed }})</span>
       </div>
       <div class="small muted">{{ j.queued_run.blocked_reason }}{% if j.queued_runs_count > 1 %} · +{{ j.queued_runs_count - 1 }} more tool call{{ "" if j.queued_runs_count - 1 == 1 else "s" }} queued{% endif %}</div>
       {% if j.queued_run.action_summary %}<div class="small muted">{{ j.queued_run.action_summary }}</div>{% endif %}
@@ -92,7 +92,7 @@
         <span class="muted">run <a href="/runs/{{ run.id }}">#{{ run.id }}</a></span>
         {% if run.case_id %}· <a href="/cases/{{ run.case_id }}">{{ run.case_id }}</a>{% endif %}
         {% if run.job_id %}· job <a href="/jobs/{{ run.job_id }}">#{{ run.job_id }}</a>{% endif %}
-        <span class="muted">· {{ run.memory_mb or 0 }} MiB · elapsed {{ run.elapsed }}</span>
+        <span class="muted">· {{ (run.memory_mb ~ ' MiB') if run.memory_mb else 'unlimited' }} · elapsed {{ run.elapsed }}</span>
         {% if run.action_summary %}<div class="small muted">{{ run.action_summary }}</div>{% endif %}
       </div>
       {% endfor %}
@@ -116,7 +116,7 @@
       <tr>
         <td class="mono">#{{ loop.index }}</td>
         <td><span class="badge {{ r.lane_badge }}">{{ r.lane_label }}</span></td>
-        <td class="small mono">{{ r.memory_mb or 0 }} MiB</td>
+        <td class="small mono">{{ (r.memory_mb ~ ' MiB') if r.memory_mb else 'unlimited' }}</td>
         <td><strong class="mono">{{ r.tool }}</strong> <span class="small muted">run <a href="/runs/{{ r.id }}">#{{ r.id }}</a></span>{% if r.action_summary %}<div class="small muted">{{ r.action_summary }}</div>{% endif %}</td>
         <td><a class="mono" href="/cases/{{ r.case_id }}">{{ r.case_id }}</a>{% if r.job_id %}<div class="small muted">job <a href="/jobs/{{ r.job_id }}">#{{ r.job_id }}</a>{% if r.job_type %} · {{ r.job_type }}{% endif %}</div>{% endif %}</td>
         <td class="small"><span class="badge">{{ r.origin or "manual" }}</span></td>
@@ -143,7 +143,7 @@
           <td class="mono"><a href="/runs/{{ r.id }}">#{{ r.id }}</a></td>
           <td class="mono">{{ r.tool }}</td>
           <td><span class="badge {{ r.lane_badge }}">{{ r.lane_label }}</span></td>
-          <td class="small mono">{{ r.memory_mb or 0 }} MiB</td>
+          <td class="small mono">{{ (r.memory_mb ~ ' MiB') if r.memory_mb else 'unlimited' }}</td>
           <td><a class="mono" href="/cases/{{ r.case_id }}">{{ r.case_id }}</a></td>
           <td class="small">{% if r.job_id %}<a href="/jobs/{{ r.job_id }}">#{{ r.job_id }}</a>{% else %}—{% endif %}</td>
           <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
