@@ -902,12 +902,33 @@ def _tool_worker_health():
             age_seconds = max(0.0, (datetime.now(timezone.utc) - hb_dt).total_seconds())
         except Exception:
             age_seconds = None
+    by_class = {}
+    for lane in lanes:
+        if isinstance(lane, dict):
+            by_class.setdefault(str(lane.get("resource_class") or "other"), []).append(lane)
+    order = [q["resource_class"] for q in TOOL_QUEUE_DEFS]
+    for cls in by_class:
+        if cls not in order:
+            order.append(cls)
+    lane_groups = []
+    for cls in order:
+        group_lanes = sorted(by_class.get(cls, []), key=lambda x: (
+            int(x.get("slot") or 0) if str(x.get("slot") or "").isdigit() else 0,
+            str(x.get("name") or ""),
+        ))
+        if group_lanes:
+            lane_groups.append({
+                "resource_class": cls,
+                "label": (TOOL_QUEUE_BY_CLASS.get(cls) or {}).get("label") or cls,
+                "lanes": group_lanes,
+            })
     return {
         "heartbeat": hb,
         "age_seconds": age_seconds,
         "age_label": _elapsed_str(hb) if hb else "",
         "alive": bool(hb and age_seconds is not None and age_seconds <= stale_seconds),
         "lanes": lanes,
+        "lane_groups": lane_groups,
         "stale_seconds": stale_seconds,
     }
 

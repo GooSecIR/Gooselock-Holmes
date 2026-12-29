@@ -85,6 +85,9 @@ textarea { resize: vertical; }
 .tabs a.active { background: #0052cc; color: #fff; border-color: #0052cc; }
 .pager { display: flex; gap: 12px; align-items: center; margin: 12px 0; }
 .prewrap { white-space: pre-wrap; }
+.statement-details > summary { cursor: pointer; color: #0052cc; font-weight: 600; }
+.statement-details[open] > summary { margin-bottom: 8px; }
+.statement-details .prewrap { margin: 0; }
 .summary { white-space: pre-wrap; line-height: 1.5; }
 .summary-md { white-space: normal; line-height: 1.48; }
 .summary-md > :first-child { margin-top: 0; }
@@ -512,6 +515,11 @@ details > summary { cursor: pointer; }
 .chat-composer { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid #ebecf0; align-items: flex-end; }
 .chat-composer textarea { flex: 1; min-height: 48px; max-height: 180px; resize: vertical; padding: 8px 10px; border: 1px solid #c1c7d0; border-radius: 4px; font: inherit; }
 .chat-hint { padding: 0 12px 9px; }
+.worker-lane-groups { display: flex; flex-direction: column; gap: 10px; }
+.worker-lane-group { border-top: 1px solid #ebecf0; padding-top: 8px; }
+.worker-lane-group:first-child { border-top: 0; padding-top: 0; }
+.worker-lane-group-title { font-size: 12px; font-weight: 600; color: #42526e; margin-bottom: 4px; }
+.worker-lane-line { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
 .chat-warning { position: relative; margin: 10px 12px 0; padding: 8px 30px 8px 10px; border: 1px solid #ff991f; border-radius: 4px; background: #fffae6; color: #7a4e00; font-size: 12.5px; line-height: 1.45; }
 .chat-warning strong { color: #974f0c; }
 .chat-warning-close { position: absolute; top: 4px; right: 5px; border: 0; background: transparent; color: #7a4e00; cursor: pointer; font-size: 18px; line-height: 1; padding: 2px 5px; }
@@ -544,6 +552,9 @@ details > summary { cursor: pointer; }
 .finding-rationale ul, .finding-rationale ol { margin: 3px 0 0; padding-left: 20px; }
 
 /* Analyst context notes */
+.context-notes-card { padding-top: 10px; }
+.context-summary { cursor: pointer; color: #0052cc; font-weight: 600; }
+.context-notes-card[open] .context-summary { margin-bottom: 10px; }
 .context-notes-card select { width: auto; max-width: 100%; padding: 7px 9px; border: 1px solid #c1c7d0; border-radius: 3px; font-size: 14px; font-family: inherit; background: #fff; }
 .context-note-list { margin-top: 12px; }
 .context-note { border-top: 1px solid #ebecf0; padding: 8px 0; }

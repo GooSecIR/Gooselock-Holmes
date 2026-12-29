@@ -64,6 +64,7 @@ def publish_heartbeat(threads):
             "name": lane_name,
             "resource_class": resource_class,
             "slot": slot,
+            "pid": os.getpid(),
             "alive": bool(thread.is_alive()),
         })
     try:

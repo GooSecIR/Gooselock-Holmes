@@ -22,6 +22,7 @@ LLM_BASE_URL = os.environ.get(
 ).rstrip("/")
 LLM_MODEL = os.environ.get("DFIR_LLM_MODEL", "qwen3.8-flash")
 LLM_SUMMARY_MODEL = os.environ.get("DFIR_LLM_SUMMARY_MODEL", LLM_MODEL)
+LLM_SUMMARY_MAX_ATTEMPTS = max(1, int(os.environ.get("DFIR_LLM_SUMMARY_MAX_ATTEMPTS", "2")))
 LLM_USER_AGENT = os.environ.get("DFIR_LLM_USER_AGENT", "dfir-agent/1.0")
 LLM_MAX_STEPS = int(os.environ.get("DFIR_LLM_MAX_STEPS", "45"))
 LLM_IDLE_TIMEOUT = float(os.environ.get("DFIR_LLM_IDLE_TIMEOUT", "90"))

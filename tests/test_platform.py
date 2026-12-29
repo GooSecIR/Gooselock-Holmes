@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import zipfile
 from pathlib import Path
@@ -1465,6 +1466,67 @@ def test_analysis_status_waits_for_sessions_and_survives_summary_error(monkeypat
     assert case["status"] == "analyzed" and case["summary"] == "Draft analysis summary."
 
 
+def test_summary_stage_retries_and_strips_preamble(monkeypatch):
+    cid, dz_id = db.create_case("Summary retry", "test")
+    summary_calls = []
+
+    def fake_chat(case_id, messages, tools, model=None, max_tokens=8192):
+        if messages and "DFIR report writer" in str(messages[0].get("content", "")):
+            summary_calls.append(model)
+            if len(summary_calls) == 1:
+                raise RuntimeError("summary gateway 502")
+            return {"choices": [{"message": {"role": "assistant", "content":
+                    "Here is the report.\n\n## Overview\nConcrete summary."}}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Raw draft."}}]}
+
+    monkeypatch.setattr(agent, "chat", fake_chat)
+    out = agent.run_analysis(cid, dz_id)
+    assert len(summary_calls) == 2
+    assert out == "## Overview\nConcrete summary."
+    assert db.get_case(cid)["summary"] == out
+    rows = db.query(
+        "SELECT extra_json FROM agent_messages WHERE case_id=? AND role='assistant' ORDER BY id DESC",
+        (cid,),
+    )
+    final = next(json.loads(r["extra_json"]) for r in rows if json.loads(r["extra_json"]).get("final"))
+    assert final["summary_stage"] == "ok" and final["summary_attempts"] == 2
+    assert final["draft"] == "Raw draft."
+
+
+def test_summary_stage_failure_falls_back_to_cleaned_draft(monkeypatch, caplog):
+    cid, dz_id = db.create_case("Summary fallback", "test")
+    draft = "Here is my summary.\n\n## Overview\nDraft facts.\n\n### Confidence & gaps\n- Low"
+    summary_calls = []
+
+    def fake_chat(case_id, messages, tools, model=None, max_tokens=8192):
+        if messages and "DFIR report writer" in str(messages[0].get("content", "")):
+            summary_calls.append(model)
+            raise RuntimeError("summary gateway down")
+        return {"choices": [{"message": {"role": "assistant", "content": draft}}]}
+
+    monkeypatch.setattr(agent, "chat", fake_chat)
+    with caplog.at_level(logging.WARNING):
+        out = agent.run_analysis(cid, dz_id)
+    assert len(summary_calls) == 2
+    assert out == "## Overview\nDraft facts.\n\n### Confidence & gaps\n- Low"
+    assert db.get_case(cid)["summary"] == out
+    rows = db.query(
+        "SELECT extra_json FROM agent_messages WHERE case_id=? AND role='assistant' ORDER BY id DESC",
+        (cid,),
+    )
+    final = next(json.loads(r["extra_json"]) for r in rows if json.loads(r["extra_json"]).get("final"))
+    assert final["summary_stage"] == "failed"
+    assert final["summary_attempts"] == 2
+    assert "RuntimeError: summary gateway down" in final["summary_error"]
+    assert final["draft"] == draft
+    assert sum("summary stage attempt" in r.getMessage() for r in caplog.records) == 2
+
+
+def test_strip_summary_preamble_keeps_headingless_text():
+    assert agent._strip_summary_preamble("Here you go.\n\n## Overview\nOk") == "## Overview\nOk"
+    assert agent._strip_summary_preamble("Plain headingless summary") == "Plain headingless summary"
+
+
 def test_worker_analysis_success_guarantees_analyzed_state(monkeypatch):
     from app import worker
     cid, dz_id = db.create_case("Worker success", "test")
@@ -2402,8 +2464,10 @@ def test_status_page_shows_tool_worker_heartbeat_and_lanes():
     assert page.status_code == 200
     assert 'id="tool-worker-status"' in page.text
     assert "Tool worker process" in page.text
-    assert "tool-light-1 · light" in page.text
-    assert "tool-normal-1 · normal (dead)" in page.text
+    assert "Light queue" in page.text and "Normal queue" in page.text
+    assert "tool-light-1" in page.text
+    assert "tool-normal-1" in page.text
+    assert 'class="worker-lane-line"' in page.text
     assert "Read-only worker status." in page.text
     assert "no restart or container-kill controls" in page.text
     assert 'id="tool-worker-status"' not in client.get("/queue").text
@@ -2444,3 +2508,36 @@ def test_plaso_and_thor_wrappers_enforce_manifest_cpu_limits():
     assert "TOOL_CPUS" in thor
     assert "--threads" in thor and "--cpu-limit 100" in thor
     assert "filtered_args" in thor and "--cpu-limit|--cpulimit|-c" in thor
+    assert '--path' in thor and '-p' in thor
+    manifest = json.loads((root / "tools/thor-lite/manifest.json").read_text())
+    assert "--path" in manifest["args"] and "--timestamp-utc" in manifest["args"]
+    assert "--utc" not in manifest["args"] and "-p" not in manifest["args"]
+
+
+def test_long_case_text_sections_are_collapsible():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    cid, _dz = db.create_case("Collapsible case", "x" * 4000)
+    db.add_context_note(cid, "context note " + "y" * 4000)
+    client = TestClient(app)
+    overview = client.get(f"/cases/{cid}?tab=overview").text
+    assert 'class="statement-details"' in overview
+    assert f'data-preserve-open="statement-overview-' in overview
+    assert 'class="context-summary"' in overview
+    assert 'data-preserve-open="analyst-context"' in overview
+    evidence = client.get(f"/cases/{cid}?tab=evidence").text
+    assert 'class="statement-details"' in evidence
+    assert 'data-preserve-open="statement-evidence-' in evidence
+
+
+def test_evidence_table_filter_handles_tabulator6_remote_params():
+    root = Path(__file__).resolve().parents[1]
+    tables = (root / "app/static/tables.js").read_text()
+    assert "params.filter || []" in tables and "params.sort || []" in tables
+    assert "tbl.replaceData()" in tables and "setPage(1) is a no-op" in tables
+    detail = (root / "app/templates/case_detail.html").read_text()
+    assert detail.count('title: "ID", field: "id"') == 1
+    assert "tables.js?v=3" in detail
+    dockerfile = (root / "tools/thor-lite/Dockerfile").read_text()
+    final_stage = dockerfile.split("FROM python:3.12-slim-trixie", 1)[1]
+    assert "ca-certificates" in final_stage

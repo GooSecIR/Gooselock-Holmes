@@ -1,6 +1,7 @@
 import contextvars
 import json
 import logging
+import re
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -158,6 +159,18 @@ def _redact(text):
     return text
 
 
+def _strip_summary_preamble(text):
+    """Drop chatty preambles before the first Markdown heading, if one exists."""
+    text = (text or "").strip()
+    if not text:
+        return text
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*#{1,3}\s+\S", line):
+            return "\n".join(lines[idx:]).strip()
+    return text
+
+
 def _save_message(case_id, role, content, extra=None):
     db.execute(
         "INSERT INTO agent_messages(case_id,job_id,role,content,extra_json,created_at) VALUES(?,?,?,?,?,?)",
@@ -259,7 +272,7 @@ Rules:
 - OCR (`ocr`) is an optional LLM-decided tool for image-only/scanned PDFs and standalone images (Tesseract, default `eng+deu`). It is never automatic; call it when text in an image/scanned PDF matters. It writes `/output/ocr.txt` and `/output/ocr.json` as artifacts.
 - {config.THOR_LABEL} is an optional deep scanner (YARA/Sigma/IOC; tool id `thor-lite`). It is a valid tool when its coverage would help, even though it costs cycles; it is not required or preferred by default. For a disk image, pass the image artifact id to `thor-lite`: the container extracts the filesystem into ephemeral scratch, scans it, returns only THOR outputs, and discards the scratch afterwards. For extracted directory evidence, THOR scans that evidence's scoped directory directly.
 - Only the listed callable functions (list_evidence, run_tool, sql_query, read_run_log, read_artifact, add_finding, update_finding, retract_finding) may be called directly. Every tool in AVAILABLE TOOLS (including knowledge, dissect, dissect-fs, cyberchef) MUST be invoked via run_tool with {{"tool": "<name>", "params": {{...}}}}.
-- When done, reply with your final draft incident summary (no tool calls): what happened, key timeline events, affected hosts/users, indicators, confidence and evidence gaps. Use compact Markdown: at most one blank line between sections, NO blank lines between bullet items, and short tight sections.
+- When done, reply with your final draft incident summary (no tool calls): what happened, key timeline events, affected hosts/users, indicators, confidence and evidence gaps. Use compact Markdown: at most one blank line between sections, NO blank lines between bullet items, and short tight sections. Start directly with the report's first Markdown heading; do not add a preamble such as "Here is my summary".
 
 AVAILABLE TOOLS (run via run_tool; use list_evidence to browse artifacts):
 {_catalog_text()}
@@ -801,32 +814,48 @@ def run_analysis(case_id, dropzone_id=None, max_steps=None):
             + analysis_review.format_unresolved_gaps(review_gaps)
         )
     final_summary = draft
+    summary_meta = {"summary_stage": "skipped" if not draft else "ok"}
     if draft:
-        try:
-            sys2 = (
-                "You are a DFIR report writer. Turn the analyst's draft and recorded findings into a concise, factual incident summary in markdown. "
-                "Do not invent facts. Use short sections: Overview, Key events, Affected hosts/users, Indicators, Confidence & gaps. "
-                "Keep it under 350 words. Format with compact Markdown: no blank lines between bullet items, at most one blank line between sections, no extra vertical spacing."
-            )
-            usr2 = (
-                f"Case: {case['title']}\nStatement: {dz['statement']}\n\n"
-                f"Recorded findings:\n{findings_text or '(none)'}\n\nAnalyst draft:\n{draft}{late_context_txt}{review_txt}"
-            )
-            resp2 = chat(case_id, [{"role": "system", "content": sys2}, {"role": "user", "content": usr2}],
-                         [], model=config.LLM_SUMMARY_MODEL, max_tokens=2000)
-            choices2 = resp2.get("choices") or []
-            if choices2 and (choices2[0].get("message") or {}).get("content"):
-                final_summary = choices2[0]["message"]["content"].strip()
-        except Exception:
-            pass
+        sys2 = (
+            "You are a DFIR report writer. Turn the analyst's draft and recorded findings into a concise, factual incident summary in markdown. "
+            "Do not invent facts. Use short sections: Overview, Key events, Affected hosts/users, Indicators, Confidence & gaps. "
+            "Keep it under 350 words. Format with compact Markdown: no blank lines between bullet items, at most one blank line between sections, no extra vertical spacing. "
+            "Output only the final report, starting directly with the first Markdown heading (e.g. ## Overview); do not add an introduction or meta commentary."
+        )
+        usr2 = (
+            f"Case: {case['title']}\nStatement: {dz['statement']}\n\n"
+            f"Recorded findings:\n{findings_text or '(none)'}\n\nAnalyst draft:\n{draft}{late_context_txt}{review_txt}"
+        )
+        attempts = max(1, int(getattr(config, "LLM_SUMMARY_MAX_ATTEMPTS", 2) or 2))
+        summary_meta = {"summary_stage": "failed", "summary_attempts": 0}
+        for attempt in range(1, attempts + 1):
+            summary_meta["summary_attempts"] = attempt
+            try:
+                resp2 = chat(case_id, [{"role": "system", "content": sys2}, {"role": "user", "content": usr2}],
+                             [], model=config.LLM_SUMMARY_MODEL, max_tokens=2000)
+                choices2 = resp2.get("choices") or []
+                content = ((choices2[0].get("message") or {}).get("content") or "").strip() if choices2 else ""
+                if not content:
+                    raise RuntimeError("summary stage returned an empty response")
+                final_summary = _strip_summary_preamble(content) or draft
+                summary_meta["summary_stage"] = "ok"
+                break
+            except Exception as exc:
+                log.warning("summary stage attempt %d/%d failed: %s", attempt, attempts, exc, exc_info=True)
+                if attempt >= attempts:
+                    summary_meta["summary_stage"] = "failed"
+                    summary_meta["summary_error"] = f"{type(exc).__name__}: {exc}"[:500]
+                    final_summary = _strip_summary_preamble(draft)
 
     if review_gaps:
         gap_text = analysis_review.format_unresolved_gaps(review_gaps)[:3000]
         if gap_text and "Unresolved reviewer gaps" not in final_summary:
             final_summary = final_summary.rstrip() + "\n\n### Unresolved reviewer gaps\n" + gap_text
     final_summary = _redact(final_summary)
-    _save_message(case_id, "assistant", final_summary, {"final": True, "steps": steps_used,
-                                                        "draft": draft if draft != final_summary else None})
+    final_extra = {"final": True, "steps": steps_used,
+                   "draft": draft if draft != final_summary else None}
+    final_extra.update(summary_meta)
+    _save_message(case_id, "assistant", final_summary, final_extra)
     try:
         n = timeline.build_sessions(case_id, dz["id"])
         if n and config.SESSION_LLM_ENABLED:

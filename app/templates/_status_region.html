@@ -34,10 +34,19 @@
       No heartbeat recorded yet (worker not started or cannot reach the database).
     {% endif %}
   </div>
-  <div class="small" style="margin-top:8px; display:flex; gap:6px; flex-wrap:wrap;">
-    {% if tw.lanes %}
-      {% for lane in tw.lanes %}
-      <span class="badge {{ 'ready' if tw.alive and lane.alive else 'error' }}">{{ lane.name }} · {{ lane.resource_class }}{% if not lane.alive %} (dead){% endif %}</span>
+  <div class="worker-lane-groups" style="margin-top:10px;">
+    {% if tw.lane_groups %}
+      {% for group in tw.lane_groups %}
+      <div class="worker-lane-group">
+        <div class="worker-lane-group-title">{{ group.label }} queue <span class="muted small">— {{ group.lanes|length }} lane{{ "" if group.lanes|length == 1 else "s" }}</span></div>
+        {% for lane in group.lanes %}
+        <div class="worker-lane-line">
+          <span class="badge {{ 'ready' if tw.alive and lane.alive else 'error' }}">{{ 'alive' if tw.alive and lane.alive else 'dead' }}</span>
+          <span class="mono small">{{ lane.name }}</span>
+          <span class="small muted">slot {{ lane.slot }}{% if lane.pid is defined and lane.pid %} · pid {{ lane.pid }}{% endif %}</span>
+        </div>
+        {% endfor %}
+      </div>
       {% endfor %}
     {% else %}
       <span class="muted">No lane status reported.</span>

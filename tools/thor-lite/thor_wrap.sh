@@ -5,7 +5,7 @@ args=("$@")
 target=""
 target_idx=-1
 for ((i=0; i<${#args[@]}; i++)); do
-  if [ "${args[$i]}" = "-p" ] && [ $((i + 1)) -lt ${#args[@]} ]; then
+  if { [ "${args[$i]}" = "-p" ] || [ "${args[$i]}" = "--path" ]; } && [ $((i + 1)) -lt ${#args[@]} ]; then
     target="${args[$((i + 1))]}"
     target_idx=$((i + 1))
     break
