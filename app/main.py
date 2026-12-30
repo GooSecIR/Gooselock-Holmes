@@ -231,7 +231,7 @@ def api_cases(request: Request):
     base = (
         "SELECT c.id, c.title, c.status, c.created_at, "
         "(SELECT COUNT(*) FROM dropzones d WHERE d.case_id=c.id) AS dz_count, "
-        "(SELECT COUNT(*) FROM findings f WHERE f.case_id=c.id) AS finding_count, "
+        "(SELECT COUNT(*) FROM findings f WHERE f.case_id=c.id AND COALESCE(f.status,'active')='active') AS finding_count, "
         "(SELECT r.tool FROM runs r WHERE r.case_id=c.id AND r.status='running' ORDER BY r.id DESC LIMIT 1) AS current_tool, "
         "(SELECT r.origin FROM runs r WHERE r.case_id=c.id AND r.status='running' ORDER BY r.id DESC LIMIT 1) AS current_origin, "
         "(SELECT j.type FROM jobs j WHERE j.case_id=c.id AND j.status='running' ORDER BY j.id DESC LIMIT 1) AS active_job "
@@ -835,6 +835,104 @@ def _llm_gate_usage():
     return {"used": used, "cap": cap, "free": max(0, cap - used)}
 
 
+TOOL_QUEUE_DEFS = (
+    {
+        "resource_class": "light",
+        "label": "Light",
+        "badge": "light",
+        "description": "knowledge · cve-research · cyberchef · db-reader · duckdb · pandas",
+        "cap_attr": "TOOL_LIGHT_WORKERS",
+        "default_cap": 2,
+    },
+    {
+        "resource_class": "normal",
+        "label": "Normal",
+        "badge": "normal",
+        "description": "all Dissect modules and everything else except plaso and thor-lite",
+        "cap_attr": "TOOL_NORMAL_WORKERS",
+        "default_cap": 1,
+    },
+    {
+        "resource_class": "io-heavy",
+        "label": "IO heavy",
+        "badge": "io-heavy",
+        "description": "plaso · thor-lite",
+        "cap_attr": "TOOL_IO_HEAVY_WORKERS",
+        "default_cap": 1,
+    },
+)
+TOOL_QUEUE_BY_CLASS = {q["resource_class"]: q for q in TOOL_QUEUE_DEFS}
+
+
+def _queue_class(resource_class):
+    cls = str(resource_class or "normal")
+    return cls if cls in TOOL_QUEUE_BY_CLASS else "normal"
+
+
+def _queue_cap(resource_class):
+    meta = TOOL_QUEUE_BY_CLASS[resource_class]
+    return max(1, int(getattr(config, meta["cap_attr"], meta["default_cap"]) or meta["default_cap"]))
+
+
+def _annotate_run_queue(run):
+    cls = _queue_class(run.get("resource_class"))
+    meta = TOOL_QUEUE_BY_CLASS[cls]
+    run["resource_class"] = cls
+    run["lane_label"] = meta["label"]
+    run["lane_badge"] = meta["badge"]
+    return run
+
+
+def _tool_worker_health():
+    hb = db.get_meta("tool_worker_heartbeat")
+    lanes = []
+    try:
+        lanes = json.loads(db.get_meta("tool_worker_lanes") or "[]")
+        if not isinstance(lanes, list):
+            lanes = []
+    except Exception:
+        lanes = []
+    stale_seconds = max(5, int(getattr(config, "TOOL_WORKER_STALE_SECONDS", 20) or 20))
+    age_seconds = None
+    if hb:
+        try:
+            hb_dt = datetime.fromisoformat(str(hb).replace("Z", "+00:00"))
+            if hb_dt.tzinfo is None:
+                hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+            age_seconds = max(0.0, (datetime.now(timezone.utc) - hb_dt).total_seconds())
+        except Exception:
+            age_seconds = None
+    by_class = {}
+    for lane in lanes:
+        if isinstance(lane, dict):
+            by_class.setdefault(str(lane.get("resource_class") or "other"), []).append(lane)
+    order = [q["resource_class"] for q in TOOL_QUEUE_DEFS]
+    for cls in by_class:
+        if cls not in order:
+            order.append(cls)
+    lane_groups = []
+    for cls in order:
+        group_lanes = sorted(by_class.get(cls, []), key=lambda x: (
+            int(x.get("slot") or 0) if str(x.get("slot") or "").isdigit() else 0,
+            str(x.get("name") or ""),
+        ))
+        if group_lanes:
+            lane_groups.append({
+                "resource_class": cls,
+                "label": (TOOL_QUEUE_BY_CLASS.get(cls) or {}).get("label") or cls,
+                "lanes": group_lanes,
+            })
+    return {
+        "heartbeat": hb,
+        "age_seconds": age_seconds,
+        "age_label": _elapsed_str(hb) if hb else "",
+        "alive": bool(hb and age_seconds is not None and age_seconds <= stale_seconds),
+        "lanes": lanes,
+        "lane_groups": lane_groups,
+        "stale_seconds": stale_seconds,
+    }
+
+
 def _queue_context():
     running = db.query(
         "SELECT j.*, c.title AS case_title FROM jobs j LEFT JOIN cases c ON c.id=j.case_id "
@@ -862,7 +960,7 @@ def _queue_context():
             "SELECT id, tool, origin, status, started_at, action_summary, dropzone_id, resource_class, memory_mb, worker_id "
             "FROM runs WHERE status='running' AND job_id=? ORDER BY id DESC LIMIT 1", (j["id"],)
         )
-        j["current_run"] = run
+        j["current_run"] = _annotate_run_queue(run) if run else None
         j["current_run_elapsed"] = _elapsed_str(run["started_at"]) if run else ""
         j["current_run_progress"] = _run_progress(j["case_id"], run) if run else None
         j["queued_run"] = None
@@ -888,32 +986,44 @@ def _queue_context():
     running_runs = db.query(run_sql + "WHERE r.status='running' ORDER BY r.id")
     queued_runs = db.query(run_sql + "WHERE r.status='queued' ORDER BY r.id")
     history_runs = db.query(run_sql + "WHERE r.status IN ('done','error','timeout') ORDER BY r.id DESC LIMIT 30")
+    lane_caps = {q["resource_class"]: _queue_cap(q["resource_class"]) for q in TOOL_QUEUE_DEFS}
+    running_by_class = {cls: [] for cls in lane_caps}
+    queued_by_class = {cls: [] for cls in lane_caps}
     for r in running_runs:
         r["elapsed"] = _elapsed_str(r.get("started_at"))
-        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal"
+        _annotate_run_queue(r)
+        running_by_class[r["resource_class"]].append(r)
     for r in history_runs:
         r["duration_label"] = _duration_between(r.get("started_at"), r.get("ended_at"))
-        r["lane_label"] = "Light" if (r.get("resource_class") == "light") else "Normal"
-    budget_mb = max(1, int(getattr(config, "TOOL_MEMORY_BUDGET_MB", 4096) or 4096))
-    used_memory_mb = sum(int(r.get("memory_mb") or 0) for r in running_runs)
-    free_memory_mb = max(0, budget_mb - used_memory_mb)
-    light_running = next((r for r in running_runs if r.get("resource_class") == "light"), None)
-    normal_running = next((r for r in running_runs if r.get("resource_class") != "light"), None)
+        _annotate_run_queue(r)
     for r in queued_runs:
-        cls = r.get("resource_class") or "normal"
-        r["lane_label"] = "Light" if cls == "light" else "Normal"
+        _annotate_run_queue(r)
+        cls = r["resource_class"]
+        meta = TOOL_QUEUE_BY_CLASS[cls]
+        queued_by_class[cls].append(r)
         r["queued_elapsed"] = _elapsed_str(r.get("queued_at") or r.get("started_at"))
-        same_lane = light_running if cls == "light" else normal_running
+        running_count = len(running_by_class[cls])
         parent_type = r.get("job_type") or ""
         case_active_writer = active_writers.get(r.get("case_id"))
         if parent_type and parent_type not in db.CASE_WRITER_JOB_TYPES and case_active_writer:
             r["blocked_reason"] = f"case writer job #{case_active_writer['id']} active — will fail fast"
-        elif same_lane:
-            r["blocked_reason"] = f"waiting for {r['lane_label'].lower()} lane (run #{same_lane['id']} running)"
-        elif int(r.get("memory_mb") or 0) > free_memory_mb:
-            r["blocked_reason"] = f"waiting for memory budget ({r.get('memory_mb') or 0} MiB needed, {free_memory_mb} MiB free)"
+        elif running_count >= lane_caps[cls]:
+            r["blocked_reason"] = f"waiting for {meta['label'].lower()} queue ({running_count}/{lane_caps[cls]} running)"
         else:
-            r["blocked_reason"] = "ready for next tool-worker poll"
+            r["blocked_reason"] = f"ready for next {meta['label'].lower()} queue slot"
+
+    lane_states = []
+    for meta in TOOL_QUEUE_DEFS:
+        cls = meta["resource_class"]
+        running_for_lane = running_by_class[cls]
+        lane_states.append({
+            **meta,
+            "cap": lane_caps[cls],
+            "running": running_for_lane,
+            "running_count": len(running_for_lane),
+            "queued_count": len(queued_by_class[cls]),
+            "idle_count": max(0, lane_caps[cls] - len(running_for_lane)),
+        })
 
     queued_by_job = {}
     for r in queued_runs:
@@ -929,12 +1039,10 @@ def _queue_context():
         "running_jobs": running, "queued_jobs": queued, "history_jobs": history,
         "tool_queue": tool_queue,
         "running_runs": running_runs, "queued_runs": queued_runs, "history_runs": history_runs,
-        "light_running": light_running, "normal_running": normal_running,
-        "light_queued_count": sum(1 for r in queued_runs if r.get("resource_class") == "light"),
-        "normal_queued_count": sum(1 for r in queued_runs if r.get("resource_class") != "light"),
+        "lane_states": lane_states,
         "job_workers": {"busy": len(running), "cap": job_worker_cap, "idle": max(0, job_worker_cap - len(running))},
-        "tool_memory": {"used": used_memory_mb, "budget": budget_mb, "free": free_memory_mb},
         "llm_gate": _llm_gate_usage(),
+        "worker_health": {"tool_worker": _tool_worker_health()},
         "has_work": bool(running or queued or running_runs or queued_runs),
     }
 
@@ -946,6 +1054,16 @@ def queue_page(request: Request):
 @app.get("/queue/fragments", response_class=HTMLResponse)
 def queue_fragment(request: Request):
     return _render_fragment("_queue_region.html", _queue_context())
+
+
+@app.get("/status", response_class=HTMLResponse)
+def status_page(request: Request):
+    return templates.TemplateResponse(request, "status.html", _queue_context())
+
+
+@app.get("/status/fragments", response_class=HTMLResponse)
+def status_fragment(request: Request):
+    return _render_fragment("_status_region.html", _queue_context())
 
 
 @app.get("/tools", response_class=HTMLResponse)
@@ -1072,6 +1190,8 @@ def new_case_page(request: Request):
     return templates.TemplateResponse(request, "new_case.html", {
         "auto_analyze": getattr(config, "AUTO_ANALYZE", True),
         "analysis_max_steps": config.suggested_analysis_steps(1),
+        "ignore_tool_timeout": True,
+        "disable_tool_memory_limit": True,
     })
 
 
@@ -1083,6 +1203,10 @@ def create_case_route(
     staged_upload_ids: str = Form(default=""),
     auto_analyze: str | None = Form(default=None),
     auto_analyze_submitted: str | None = Form(default=None),
+    ignore_tool_timeout: str | None = Form(default=None),
+    ignore_tool_timeout_submitted: str | None = Form(default=None),
+    disable_tool_memory_limit: str | None = Form(default=None),
+    disable_tool_memory_limit_submitted: str | None = Form(default=None),
     analysis_max_steps: str | None = Form(default=None),
 ):
     staged_entries = []
@@ -1100,7 +1224,19 @@ def create_case_route(
     except Exception:
         analysis_max_steps = config.suggested_analysis_steps(upload_count)
     analysis_max_steps = max(1, min(1000, int(analysis_max_steps)))
-    case_id, dz_id = db.create_case(title, statement, analysis_max_steps=analysis_max_steps)
+    if ignore_tool_timeout_submitted is not None:
+        ignore_timeout_on = str(ignore_tool_timeout or "").strip().lower() in ("1", "true", "yes", "on")
+    else:
+        ignore_timeout_on = True
+    if disable_tool_memory_limit_submitted is not None:
+        disable_memory_on = str(disable_tool_memory_limit or "").strip().lower() in ("1", "true", "yes", "on")
+    else:
+        disable_memory_on = True
+    case_id, dz_id = db.create_case(
+        title, statement, analysis_max_steps=analysis_max_steps,
+        ignore_tool_timeout=ignore_timeout_on,
+        disable_tool_memory_limit=disable_memory_on,
+    )
     dz = db.get_dropzone(dz_id)
     dz_dir = db.dropzone_dir(case_id, dz["name"])
     ev = dz_dir / "evidence"
@@ -1193,7 +1329,10 @@ def case_detail(request: Request, case_id: str, tab: str = "overview", spage: in
             r["params"] = json.loads(r["params_json"] or "{}")
         except Exception:
             r["params"] = {}
-    findings = db.query("SELECT * FROM findings WHERE case_id=? ORDER BY id", (case_id,))
+    findings = db.query(
+        "SELECT * FROM findings WHERE case_id=? AND COALESCE(status,'active')='active' ORDER BY id",
+        (case_id,),
+    )
     for f in findings:
         try:
             f["events"] = json.loads(f["events_json"] or "[]")
@@ -1479,7 +1618,10 @@ def _job_detail_context(job, include_header=True):
         msgs = _job_agent_messages(job)
         job_agent_calls, job_agent_steps = agent_calls.collect_agent_calls(job["case_id"], messages=msgs)
         job_agent_summary = agent_calls.summarize_calls(job_agent_calls)
-    findings_count = db.one("SELECT COUNT(*) AS c FROM findings WHERE case_id=?", (job["case_id"],))["c"]
+    findings_count = db.one(
+        "SELECT COUNT(*) AS c FROM findings WHERE case_id=? AND COALESCE(status,'active')='active'",
+        (job["case_id"],),
+    )["c"]
     ctx = _case_header_context(case) if include_header else {"case": case}
     ctx.update({
         "job": job, "dz": dz, "job_runs": runs, "job_current_run": job_current_run,
@@ -1536,7 +1678,10 @@ def fragment_overview(case_id: str):
     dzs = db.list_dropzones(case_id)
     dropzones = [dict(d) for d in dzs]
     jobs, busy, _active_job, _current_run = _case_status_bits(case)
-    findings = db.query("SELECT * FROM findings WHERE case_id=? ORDER BY id", (case_id,))
+    findings = db.query(
+        "SELECT * FROM findings WHERE case_id=? AND COALESCE(status,'active')='active' ORDER BY id",
+        (case_id,),
+    )
     for f in findings:
         try:
             f["events"] = json.loads(f["events_json"] or "[]")

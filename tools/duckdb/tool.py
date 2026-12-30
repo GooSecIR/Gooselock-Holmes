@@ -60,8 +60,11 @@ def main():
     inputs = json.loads(os.environ.get("TOOL_INPUTS_JSON", "[]"))
     sql = (params.get("sql") or "").strip()
     max_rows = max(1, min(int(params.get("max_rows") or 200), 1000))
+    save_format = str(params.get("save_format") or "none").strip().lower()
     if not sql:
         return emit({"error": "sql parameter is required"}, 1)
+    if save_format not in ("none", "csv", "parquet"):
+        return emit({"error": "save_format must be one of: none, csv, parquet"}, 1)
 
     con = duckdb.connect(":memory:")
     used = set()
@@ -141,12 +144,34 @@ def main():
         return emit({"error": "Only read-only queries (SELECT/WITH/DESCRIBE/SHOW) are allowed", "views": views, "notes": notes}, 1)
     if ";" in stmt:
         return emit({"error": "Only a single SQL statement is allowed", "views": views, "notes": notes}, 1)
+    if save_format != "none" and not re.match(r"(?is)^(select|with)\b", stmt):
+        return emit({"error": "save_format requires a SELECT/WITH query", "views": views, "notes": notes}, 1)
     try:
-        cur = con.execute(stmt)
+        saved = None
+        if save_format != "none":
+            con.execute(f"CREATE OR REPLACE TEMP TABLE _filtered_export AS {stmt}")
+            filename = f"filtered.{save_format}"
+            target = f"/output/{filename}"
+            if save_format == "csv":
+                con.execute(f"COPY _filtered_export TO {lit(target)} (FORMAT CSV, HEADER TRUE)")
+            else:
+                con.execute(f"COPY _filtered_export TO {lit(target)} (FORMAT PARQUET)")
+            saved = {
+                "file": filename,
+                "path": target,
+                "format": save_format,
+                "rows": int(con.execute("SELECT COUNT(*) FROM _filtered_export").fetchone()[0]),
+            }
+            cur = con.execute("SELECT * FROM _filtered_export")
+        else:
+            cur = con.execute(stmt)
         cols = [d[0] for d in cur.description] if cur.description else []
         rows = cur.fetchmany(max_rows)
         out_rows = [[jsonable(v) for v in r] for r in rows]
-        return emit({"columns": cols, "rows": out_rows, "row_count": len(out_rows), "views": views, "notes": notes}, 0)
+        payload = {"columns": cols, "rows": out_rows, "row_count": len(out_rows), "views": views, "notes": notes}
+        if saved:
+            payload["saved_file"] = saved
+        return emit(payload, 0)
     except Exception as exc:
         return emit({"error": str(exc), "views": views, "notes": notes}, 1)
 

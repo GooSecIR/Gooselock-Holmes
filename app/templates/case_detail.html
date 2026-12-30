@@ -23,7 +23,14 @@
 {% for d in dropzones %}
 <div class="card">
   <h3 style="margin-top:0;">{{ d.name }} <span class="badge {{ d.ingest_status }}">{{ d.ingest_status }}</span></h3>
-  <div class="prewrap">{{ d.statement or "(no statement)" }}</div>
+  {% if d.statement %}
+  <details class="statement-details" data-preserve-open="statement-overview-{{ d.id }}">
+    <summary>Statement</summary>
+    <div class="prewrap">{{ d.statement }}</div>
+  </details>
+  {% else %}
+  <div class="muted">(no statement)</div>
+  {% endif %}
 </div>
 {% endfor %}
 
@@ -74,7 +81,14 @@
 {% for d in dropzones %}
 <div class="card">
   <h3 style="margin-top:0;">Dropzone {{ d.name }} <span class="badge {{ d.ingest_status }}">{{ d.ingest_status }}</span></h3>
-  <div class="prewrap" style="margin-bottom:10px;">{{ d.statement or "(no statement)" }}</div>
+  {% if d.statement %}
+  <details class="statement-details" data-preserve-open="statement-evidence-{{ d.id }}" style="margin-bottom:10px;">
+    <summary>Statement</summary>
+    <div class="prewrap">{{ d.statement }}</div>
+  </details>
+  {% else %}
+  <div class="muted small" style="margin-bottom:10px;">(no statement)</div>
+  {% endif %}
   {% if d.uploads %}
   <div class="table-wrap">
     <table>
@@ -174,7 +188,7 @@
 {% block scripts %}
 {% if tab in ('evidence', 'sessions') %}
 <script src="/static/vendor/tabulator.min.js"></script>
-<script src="/static/tables.js?v=2"></script>
+<script src="/static/tables.js?v=3"></script>
 <script>
 (function () {
   var caseId = {{ case.id|tojson }};

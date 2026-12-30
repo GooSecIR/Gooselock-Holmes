@@ -38,11 +38,13 @@
         var qs = new URLSearchParams();
         qs.set("page", params.page || 1);
         qs.set("size", params.size || options.paginationSize || 50);
-        if (params.sorters && params.sorters.length) {
-          qs.set("sorters", JSON.stringify(params.sorters));
+        var sorters = (params.sorters && params.sorters.length) ? params.sorters : (params.sort || []);
+        var filters = (params.filters && params.filters.length) ? params.filters : (params.filter || []);
+        if (sorters && sorters.length) {
+          qs.set("sorters", JSON.stringify(sorters));
         }
-        if (params.filters && params.filters.length) {
-          qs.set("filters", JSON.stringify(params.filters));
+        if (filters && filters.length) {
+          qs.set("filters", JSON.stringify(filters));
         }
         Object.keys(paramsRef).forEach(function (k) {
           var v = paramsRef[k];
@@ -78,15 +80,20 @@
     tbl.dfirRefresh = function (opts) {
       opts = opts || {};
       try {
-        if (opts.resetPage === false) {
-          var page = tbl.getPage ? (tbl.getPage() || 1) : 1;
-          if (tbl.setPage) tbl.setPage(page);
-          else if (tbl.replaceData) tbl.replaceData();
-        } else {
-          tbl.setPage(1);
+        var beforePage = tbl.getPage ? (tbl.getPage() || 1) : 1;
+        var targetPage = opts.resetPage === false ? beforePage : 1;
+        if (targetPage !== beforePage && tbl.setPage) {
+          tbl.setPage(targetPage);
+        } else if (tbl.replaceData) {
+          // setPage(1) is a no-op when already on page 1; force a reload.
+          tbl.replaceData();
+        } else if (tbl.setPage) {
+          tbl.setPage(targetPage);
+        } else if (tbl.setData) {
+          tbl.setData();
         }
       } catch (e) {
-        try { tbl.setPage(1); } catch (e2) {}
+        try { tbl.replaceData ? tbl.replaceData() : tbl.setPage(1); } catch (e2) {}
       }
     };
     return tbl;

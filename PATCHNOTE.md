@@ -368,6 +368,8 @@ Live verification:
 
 ## 12. Simplified parallel execution model
 
+> Superseded by §13 for tool queues: the optimistic retry and global memory budget described here were removed.
+
 - Added durable `jobs` concurrency for 3 job workers with atomic `claim_job()` (`BEGIN IMMEDIATE` + conditional update), per-job worker ID/heartbeat/lease, stale-lease reaping, and per-case writer serialization.
 - Added `runs` as the Docker tool queue (`queued → running → done/error/timeout`) with a dedicated single `app/tool_worker.py` process:
   - **light lane:** `knowledge`, `cve-research`, `cyberchef`, `db-reader`, `dissect`, plus optimistic first attempts for `duckdb` and `pandas`;
@@ -381,3 +383,42 @@ Live verification:
 - Added tests for atomic/unique job claims, case-writer exclusion and concurrent chat read-only admission, light/normal lane memory budgeting, parallel light-call ordering while heavy calls wait, and global LLM concurrency/timeout behavior.
 - Verification: `50 passed` in `tests/test_platform.py`; live stack restarted with 3 job workers + 1 tool worker; `/queue` returned 200.
 - Rebuilt `/queue` as a live execution dashboard: job-worker occupancy, tool worker memory usage and light/normal lane state, actual `runs` queue with per-call lane/memory/wait reason, shared LLM gate usage, queued-job wait reasons, planned forecast, and collapsible tool/job history. Running job cards distinguish an active tool from a queued tool wait: they show `waiting for tool slot`, the queued tool/run ID, lane, memory, elapsed wait and scheduler reason instead of the generic “agent working” text.
+
+## 13. Fixed three-queue execution, filtered DuckDB exports, and per-evidence ingest graph
+
+- Replaced the previous light/normal lanes and optimistic OOM retry with **three fixed, independent queues**:
+  - `light`: `knowledge`, `cve-research`, `cyberchef`, `db-reader`, `duckdb`, `pandas`;
+  - `normal`: all Dissect modules (`dissect`, `dissect-fs`, `dissect-bundle`) and all other tools except `plaso`;
+  - `io-heavy`: `plaso` only.
+- No cross-queue borrowing or fallback. Added `DFIR_TOOL_LIGHT_WORKERS` (default `2`), `DFIR_TOOL_NORMAL_WORKERS` (default `1`), `DFIR_TOOL_IO_HEAVY_WORKERS` (default `1`); documented the 40-core example `10/5/3`.
+- Removed optimistic light→normal retry and all `DFIR_OPTIMISTIC_TOOL_MEMORY_MB` behavior. Removed the global `MemoryBudget` / `DFIR_TOOL_MEMORY_BUDGET_MB` admission logic; container `mem_limit` remains the hard per-run cap from each manifest, and OOM now fails the run with a clear memory-limit error.
+- Deferred the 2.5× manifest memory-cap increase to a production deployment change; this change keeps existing manifest memory values.
+- Rebuilt `/queue` for three queues: per-queue slot capacities, all running runs per queue, queued counts and reasons (`waiting for <queue> (n/cap running)`), plus `io-heavy` badges; removed the global memory meter and optimistic/retry labels.
+- Added optional `save_format=none|csv|parquet` to the `duckdb` tool. `csv` writes the complete filtered query result to `/output/filtered.csv` for pandas; `parquet` writes `/output/filtered.parquet` for DuckDB reuse. `max_rows` limits only the returned preview. Agent/chat prompts now direct large tabular work to `duckdb`/`db-reader`/`sql_query`, with `save_format=csv` when pandas needs a narrowed artifact.
+- Reworked `app/process_graph.py` into 4 phases: **1. Ingest by evidence** (nested `EVG_*` per-evidence subgraphs containing the evidence source, extraction, and tools), 2. Combined timeline/context, 3. Agent investigation/sessions, 4. Outputs. Updated the process page and README accordingly.
+- Tests updated/added for three-queue exact-class isolation, queue page three-queue UI, removed optimistic/budget behavior, DuckDB export/prompt guidance, and nested ingest graph grouping. Verification: `51 passed` in `tests/test_platform.py`.
+
+## 14. Evidence-aware analysis reviewer and finding revision loop
+
+- Added `app/analysis_review.py`:
+  - Deterministic (no-LLM) coverage scan compares active findings' cited `events_json` IDs with timeline event groups. It reports uncited high-signal operations, source-level totals, high-signal event samples, failed-login clusters by IP/user/date, and summary entities not mentioned in findings. Each high-signal uncited operation gets a stable `cov:*` key and sample event IDs as a mandatory coverage checklist.
+  - Read-only reviewer pass uses only `sql_query`, `list_evidence`, `read_artifact`, and `read_run_log`; it cannot run Docker tools or edit findings. It must classify every coverage checklist key as `documented`, `benign`, `out_of_scope`, or `missing`; missing/unclassified keys become mandatory coverage gaps with stable keys. Output is strict JSON with `critical`/`important`/`minor` gaps, capped at 10 regular gaps.
+  - Reviewer failures/invalid JSON fail open; analysis continues to the report writer.
+- Integrated reviewer passes into `agent.run_analysis()`:
+  - Main analyst draft → reviewer pass 1 → optional revision loop → reviewer pass 2 verification; default max 3 passes. Subsequent passes receive previous gaps with stable keys and stop early if the blocking-gap count does not decrease.
+  - Only critical/important gaps trigger revision. Revision budget is `min(50, 10 + 5 × (critical + important) + (5 if multiple evidence units))` total steps across revision rounds.
+  - Revision feedback is appended to the main analyst messages; revision uses the normal tool-enabled loop and stops early on final answer/no tool calls.
+  - Unresolved/minor gaps are passed to the report writer for the final **Confidence & gaps** section.
+  - Reviewer audit rounds are saved in `agent_messages` with `reviewer: true` metadata.
+- Added analysis-only {`update_finding`, `retract_finding`} tools and findings migration columns (`status`, `retracted_reason`, `updated_at`). Active finding queries, timeline flags/dedupe, chat context, process graph, and UI counts now exclude retracted findings.
+- Process graph now shows a fifth phase, **4. Analysis review and revision**: deterministic coverage scan, each reviewer pass with verdict/gap counts, revision budget nodes, and unresolved-gap/error states; Outputs becomes phase 5.
+- Reviewer JSON parsing scans for the first valid JSON object with `verdict`/`gaps`; one repair prompt is attempted before failing open, and reviewer failures are recorded as `reviewer: true` audit messages.
+- Added `tests/test_analysis_review.py` and test env disabling reviewer by default; coverage includes deterministic coverage findings, budget formula, finding edit/retract isolation, no-gap single pass, gap→revision→verify, unresolved gaps in report, invalid JSON fail-open, reviewer tool whitelist, JSON parsing with surrounding prose, and process-graph reviewer/revision nodes.
+- Updated README, `.env.example`, process page text, and analysis prompts. Verification: `63 passed`.
+
+## 15. Streaming LLM completions
+
+- `app/llm.py:chat()` now sends `"stream": true` by default (`DFIR_LLM_STREAM=1`) and consumes SSE chunks with `httpx.Client.stream(...)`.
+- Reassembles `delta.content` and indexed `delta.tool_calls` fragments into the existing non-streaming response shape (`choices[0].message.content`, `message.tool_calls`, `finish_reason`, optional `usage`), so all callers remain unchanged.
+- Streaming idle timeout is per-chunk (`read` timeout resets on each chunk); a separate wall-clock total timeout is enforced while consuming the stream. Mid-stream stalls/disconnects/incomplete streams discard partial output and retry the full request from scratch.
+- Supports `DFIR_LLM_STREAM=0` fallback to the previous non-streaming POST path; updated tests for SSE content/tool-call assembly, midstream retry discard, timeout retry, and concurrency gate. Verification: `65 passed`.

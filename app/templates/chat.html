@@ -19,6 +19,16 @@
       <h3 id="chat-title">Select or start a chat</h3>
       <span class="muted small" id="chat-status"></span>
     </div>
+    {% set analysis_complete = case.summary and case.status == 'analyzed' %}
+    {% if not analysis_complete %}
+    <div class="chat-warning" id="chat-initial-analysis-warning" role="status">
+      <button type="button" class="chat-warning-close" id="chat-analysis-warning-close" aria-label="Dismiss warning" title="Dismiss">×</button>
+      <strong>Chat functionality is incomplete.</strong> The initial full analysis has not finished yet, so the case summary, findings, and some heavy or state-changing tools may be unavailable until it does.
+      {% if analysis_active %} Analysis is currently queued or running; wait for it to finish, or retry from the case Overview if it fails.
+      {% elif latest_analysis and latest_analysis.status == 'error' %} The last analysis failed; retry it from the case Overview.
+      {% else %} Run <strong>Analyze</strong> from the case Overview to unlock full chat capabilities.{% endif %}
+    </div>
+    {% endif %}
     <div id="chat-messages" class="chat-messages"></div>
     <form id="chat-form" class="chat-composer">
       <textarea id="chat-input" rows="3" placeholder="Ask about the evidence, e.g. Are there signs of data exfil?"></textarea>
@@ -30,7 +40,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/tables.js?v=2"></script>
+<script src="/static/tables.js?v=3"></script>
 <script>
 (function () {
   var caseId = {{ case.id|tojson }};
@@ -43,6 +53,19 @@
   var sendBtn = document.getElementById("chat-send");
   var newBtn = document.getElementById("chat-new-btn");
   var state = { chats: [], currentId: null, current: null, timer: null, wasBusy: false, loadingThread: false, creating: false };
+
+  var warningEl = document.getElementById("chat-initial-analysis-warning");
+  var warningClose = document.getElementById("chat-analysis-warning-close");
+  var warningKey = "dfir-dismissed-chat-analysis-warning-" + caseId;
+  try {
+    if (warningEl && localStorage.getItem(warningKey) === "1") warningEl.style.display = "none";
+  } catch (e) {}
+  if (warningClose) {
+    warningClose.addEventListener("click", function () {
+      if (warningEl) warningEl.style.display = "none";
+      try { localStorage.setItem(warningKey, "1"); } catch (e) {}
+    });
+  }
 
   function esc(s) { return window.dfirEsc ? dfirEsc(s) : String(s == null ? "" : s); }
   function trunc(s, n) { return window.dfirTruncate ? dfirTruncate(s, n) : String(s || "").slice(0, n); }

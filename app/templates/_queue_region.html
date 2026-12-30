@@ -7,13 +7,14 @@
     <div class="small muted">{{ job_workers.idle }} idle worker slot{{ "" if job_workers.idle == 1 else "s" }} · durable `jobs`</div>
   </div>
   <div class="card queue-summary-card">
-    <div class="queue-summary-head"><span>Tool worker</span><span class="badge">runs queue</span></div>
-    <div class="queue-stat">{{ tool_memory.used }}<span>/{{ tool_memory.budget }} MiB</span> <small>reserved</small></div>
-    <div class="queue-meter"><span style="width: {{ ((tool_memory.used / tool_memory.budget) * 100) | round | int }}%"></span></div>
+    <div class="queue-summary-head"><span>Tool queues</span><span class="badge">fixed</span></div>
+    <div class="queue-stat">{{ running_runs|length }}<span>/{{ lane_states|sum(attribute='cap') }}</span> <small>busy slots</small></div>
+    <div class="queue-meter"><span style="width: {{ ((running_runs|length / lane_states|sum(attribute='cap')) * 100) | round | int }}%"></span></div>
     <div class="small muted">
-      <span class="queue-dot {{ 'busy' if normal_running else 'idle' }}"></span>Normal: {{ 'busy' if normal_running else 'idle' }}
-      &nbsp;·&nbsp;
-      <span class="queue-dot {{ 'busy' if light_running else 'idle' }}"></span>Light: {{ 'busy' if light_running else 'idle' }}
+      {% for lane in lane_states %}
+      <span class="queue-dot {{ 'busy' if lane.running_count else 'idle' }}"></span>{{ lane.label }}: {{ lane.running_count }}/{{ lane.cap }}
+      {% if not loop.last %}&nbsp;·&nbsp;{% endif %}
+      {% endfor %}
       &nbsp;·&nbsp;{{ queued_runs|length }} queued
     </div>
   </div>
@@ -40,7 +41,7 @@
     {% if j.current_run %}
       <div>
         Current tool: <strong class="mono">{{ j.current_run.tool }}</strong>
-        <span class="badge {{ 'light' if j.current_run.resource_class == 'light' else 'normal' }}">{{ 'light' if j.current_run.resource_class == 'light' else 'normal' }}</span>
+        <span class="badge {{ j.current_run.lane_badge }}">{{ j.current_run.lane_label }}</span>
         <span class="muted">({{ j.current_run.origin }})</span>
         · run <a href="/runs/{{ j.current_run.id }}">#{{ j.current_run.id }}</a>
         · started {{ j.current_run.started_at }} · elapsed {{ j.current_run_elapsed }}
@@ -59,9 +60,9 @@
       <div>
         <span class="badge queued">waiting for tool slot</span>
         <strong class="mono">{{ j.queued_run.tool }}</strong>
-        <span class="badge {{ 'light' if j.queued_run.resource_class == 'light' else 'normal' }}">{{ j.queued_run.lane_label }}</span>
+        <span class="badge {{ j.queued_run.lane_badge }}">{{ j.queued_run.lane_label }}</span>
         <span class="muted">run <a href="/runs/{{ j.queued_run.id }}">#{{ j.queued_run.id }}</a></span>
-        <span class="muted">· {{ j.queued_run.memory_mb or 0 }} MiB · queued {{ j.queued_run.queued_at or j.queued_run.started_at or "—" }} (waiting {{ j.queued_run.queued_elapsed }})</span>
+        <span class="muted">· {{ (j.queued_run.memory_mb ~ ' MiB') if j.queued_run.memory_mb else 'unlimited' }} · queued {{ j.queued_run.queued_at or j.queued_run.started_at or "—" }} (waiting {{ j.queued_run.queued_elapsed }})</span>
       </div>
       <div class="small muted">{{ j.queued_run.blocked_reason }}{% if j.queued_runs_count > 1 %} · +{{ j.queued_runs_count - 1 }} more tool call{{ "" if j.queued_runs_count - 1 == 1 else "s" }} queued{% endif %}</div>
       {% if j.queued_run.action_summary %}<div class="small muted">{{ j.queued_run.action_summary }}</div>{% endif %}
@@ -76,57 +77,46 @@
 <div class="empty">No job is running right now.</div>
 {% endif %}
 
-<h2>Tool execution queue <span class="queue-h2-note">1 light + 1 normal lane · memory budget {{ tool_memory.budget }} MiB</span></h2>
+<h2>Tool execution queues <span class="queue-h2-note">3 fixed queues · no borrowing · per-container memory limits from manifests</span></h2>
 <div class="queue-lanes">
+  {% for lane in lane_states %}
   <div class="card queue-lane-card">
     <div class="queue-summary-head">
-      <span><span class="badge light">light lane</span> <span class="small muted">knowledge · cve-research · cyberchef · db-reader · dissect</span></span>
-      <span class="badge {{ 'running' if light_running else 'ready' }}">{{ 'running' if light_running else 'idle' }}</span>
+      <span><span class="badge {{ lane.badge }}">{{ lane.label|lower }} queue</span> <span class="small muted">{{ lane.description }}</span></span>
+      <span class="badge {{ 'running' if lane.running_count else 'ready' }}">{{ lane.running_count }}/{{ lane.cap }} {{ 'running' if lane.running_count else 'idle' }}</span>
     </div>
-    {% if light_running %}
+    {% if lane.running %}
+      {% for run in lane.running %}
       <div class="queue-lane-run">
-        <strong class="mono">{{ light_running.tool }}</strong>
-        <span class="muted">run <a href="/runs/{{ light_running.id }}">#{{ light_running.id }}</a></span>
-        {% if light_running.case_id %}· <a href="/cases/{{ light_running.case_id }}">{{ light_running.case_id }}</a>{% endif %}
-        {% if light_running.job_id %}· job <a href="/jobs/{{ light_running.job_id }}">#{{ light_running.job_id }}</a>{% endif %}
-        <span class="muted">· {{ light_running.memory_mb or 0 }} MiB · elapsed {{ light_running.elapsed }}</span>
-        {% if light_running.action_summary %}<div class="small muted">{{ light_running.action_summary }}</div>{% endif %}
+        <strong class="mono">{{ run.tool }}</strong>
+        <span class="muted">run <a href="/runs/{{ run.id }}">#{{ run.id }}</a></span>
+        {% if run.case_id %}· <a href="/cases/{{ run.case_id }}">{{ run.case_id }}</a>{% endif %}
+        {% if run.job_id %}· job <a href="/jobs/{{ run.job_id }}">#{{ run.job_id }}</a>{% endif %}
+        <span class="muted">· {{ (run.memory_mb ~ ' MiB') if run.memory_mb else 'unlimited' }} · elapsed {{ run.elapsed }}</span>
+        {% if run.action_summary %}<div class="small muted">{{ run.action_summary }}</div>{% endif %}
       </div>
+      {% endfor %}
     {% else %}
-      <div class="small muted">Lane idle. {{ light_queued_count }} light tool call{{ "" if light_queued_count == 1 else "s" }} queued.</div>
+      <div class="small muted">Queue idle. {{ lane.queued_count }} {{ lane.label|lower }} tool call{{ "" if lane.queued_count == 1 else "s" }} queued.</div>
+    {% endif %}
+    {% if lane.running and lane.queued_count %}
+      <div class="small muted">{{ lane.queued_count }} queued in this queue.</div>
     {% endif %}
   </div>
-  <div class="card queue-lane-card">
-    <div class="queue-summary-head">
-      <span><span class="badge normal">normal lane</span> <span class="small muted">everything else · one container at a time</span></span>
-      <span class="badge {{ 'running' if normal_running else 'ready' }}">{{ 'running' if normal_running else 'idle' }}</span>
-    </div>
-    {% if normal_running %}
-      <div class="queue-lane-run">
-        <strong class="mono">{{ normal_running.tool }}</strong>
-        <span class="muted">run <a href="/runs/{{ normal_running.id }}">#{{ normal_running.id }}</a></span>
-        {% if normal_running.case_id %}· <a href="/cases/{{ normal_running.case_id }}">{{ normal_running.case_id }}</a>{% endif %}
-        {% if normal_running.job_id %}· job <a href="/jobs/{{ normal_running.job_id }}">#{{ normal_running.job_id }}</a>{% endif %}
-        <span class="muted">· {{ normal_running.memory_mb or 0 }} MiB · elapsed {{ normal_running.elapsed }}</span>
-        {% if normal_running.action_summary %}<div class="small muted">{{ normal_running.action_summary }}</div>{% endif %}
-      </div>
-    {% else %}
-      <div class="small muted">Lane idle. {{ normal_queued_count }} normal tool call{{ "" if normal_queued_count == 1 else "s" }} queued.</div>
-    {% endif %}
-  </div>
+  {% endfor %}
 </div>
 
 <h3>Queued tool calls ({{ queued_runs|length }})</h3>
 {% if queued_runs %}
 <div class="table-wrap">
   <table>
-    <thead><tr><th>Position</th><th>Lane</th><th>Memory</th><th>Tool</th><th>Case / Job</th><th>Origin</th><th>Queued</th><th>Waiting</th></tr></thead>
+    <thead><tr><th>Position</th><th>Queue</th><th>Memory</th><th>Tool</th><th>Case / Job</th><th>Origin</th><th>Queued</th><th>Waiting</th></tr></thead>
     <tbody>
       {% for r in queued_runs %}
       <tr>
         <td class="mono">#{{ loop.index }}</td>
-        <td><span class="badge {{ 'light' if r.resource_class == 'light' else 'normal' }}">{{ r.lane_label }}</span></td>
-        <td class="small mono">{{ r.memory_mb or 0 }} MiB</td>
+        <td><span class="badge {{ r.lane_badge }}">{{ r.lane_label }}</span></td>
+        <td class="small mono">{{ (r.memory_mb ~ ' MiB') if r.memory_mb else 'unlimited' }}</td>
         <td><strong class="mono">{{ r.tool }}</strong> <span class="small muted">run <a href="/runs/{{ r.id }}">#{{ r.id }}</a></span>{% if r.action_summary %}<div class="small muted">{{ r.action_summary }}</div>{% endif %}</td>
         <td><a class="mono" href="/cases/{{ r.case_id }}">{{ r.case_id }}</a>{% if r.job_id %}<div class="small muted">job <a href="/jobs/{{ r.job_id }}">#{{ r.job_id }}</a>{% if r.job_type %} · {{ r.job_type }}{% endif %}</div>{% endif %}</td>
         <td class="small"><span class="badge">{{ r.origin or "manual" }}</span></td>
@@ -146,14 +136,14 @@
   <summary style="cursor:pointer;"><strong>Tool execution history (last {{ history_runs|length }})</strong> <span class="muted small">— completed / failed / timed out</span></summary>
   <div class="table-wrap" style="margin-top:10px;">
     <table>
-      <thead><tr><th>Run</th><th>Tool</th><th>Lane</th><th>Mem</th><th>Case</th><th>Job</th><th>Status</th><th>Started</th><th>Ended</th><th>Duration</th><th>Summary / error</th></tr></thead>
+      <thead><tr><th>Run</th><th>Tool</th><th>Queue</th><th>Mem</th><th>Case</th><th>Job</th><th>Status</th><th>Started</th><th>Ended</th><th>Duration</th><th>Summary / error</th></tr></thead>
       <tbody>
         {% for r in history_runs %}
         <tr>
           <td class="mono"><a href="/runs/{{ r.id }}">#{{ r.id }}</a></td>
           <td class="mono">{{ r.tool }}</td>
-          <td><span class="badge {{ 'light' if r.resource_class == 'light' else 'normal' }}">{{ r.lane_label }}</span></td>
-          <td class="small mono">{{ r.memory_mb or 0 }} MiB</td>
+          <td><span class="badge {{ r.lane_badge }}">{{ r.lane_label }}</span></td>
+          <td class="small mono">{{ (r.memory_mb ~ ' MiB') if r.memory_mb else 'unlimited' }}</td>
           <td><a class="mono" href="/cases/{{ r.case_id }}">{{ r.case_id }}</a></td>
           <td class="small">{% if r.job_id %}<a href="/jobs/{{ r.job_id }}">#{{ r.job_id }}</a>{% else %}—{% endif %}</td>
           <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>

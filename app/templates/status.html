@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Status — Gooselock Holmes{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Status</h1>
+    <div class="muted small">Read-only worker and lane status. Refreshes automatically; no restart or container-kill controls are provided here.</div>
+  </div>
+</div>
+{% include "_status_region.html" %}
+{% endblock %}

@@ -18,9 +18,33 @@ class RunnerError(Exception):
     pass
 
 
-LIGHT_TOOL_NAMES = frozenset({"knowledge", "cve-research", "cyberchef", "db-reader", "dissect"})
-OPTIMISTIC_LIGHT_TOOLS = frozenset({"duckdb", "pandas"})
+LIGHT_TOOL_NAMES = frozenset({"knowledge", "cve-research", "cyberchef", "db-reader", "duckdb", "pandas"})
+IO_HEAVY_TOOL_NAMES = frozenset({"plaso", "thor-lite"})
 LOCAL_LIGHT_TOOLS = frozenset({"list_evidence", "sql_query", "read_artifact", "read_run_log"})
+
+
+def _case_tool_limits(case_id):
+    """Return (ignore_timeout, disable_memory_limit) for a case; both default on."""
+    try:
+        row = db.one(
+            "SELECT ignore_tool_timeout, disable_tool_memory_limit FROM cases WHERE id=?",
+            (case_id,),
+        )
+    except Exception:
+        row = None
+    if not row:
+        return True, True
+
+    def _flag(name):
+        value = row.get(name)
+        if value is None:
+            return True
+        try:
+            return bool(int(value))
+        except Exception:
+            return bool(value)
+
+    return _flag("ignore_tool_timeout"), _flag("disable_tool_memory_limit")
 _CLIENT = None
 _AVAIL_CACHE = {}
 _MANIFEST_CACHE = {}
@@ -229,7 +253,11 @@ def _resolve_scope(dz_dir, manifest, tool, case_id, dropzone_id, inputs, evidenc
 
 
 def tool_resource_class(tool):
-    return "light" if tool in LIGHT_TOOL_NAMES else "normal"
+    if tool in LIGHT_TOOL_NAMES:
+        return "light"
+    if tool in IO_HEAVY_TOOL_NAMES:
+        return "io-heavy"
+    return "normal"
 
 
 def is_light_tool(tool):
@@ -237,12 +265,6 @@ def is_light_tool(tool):
 
 
 def submission_resources(tool, prepared):
-    """Tools that are usually small start in the light lane with an optimistic
-    memory limit; OOM/SIGKILL attempts are requeued once in the normal lane."""
-    if tool in OPTIMISTIC_LIGHT_TOOLS:
-        cap = max(256, int(getattr(config, "OPTIMISTIC_TOOL_MEMORY_MB", 1024) or 1024))
-        mem = min(int(prepared.get("memory_mb") or cap), cap)
-        return "light", mem
     return prepared.get("resource_class") or "normal", int(prepared.get("memory_mb") or 0)
 
 
@@ -370,6 +392,9 @@ def submit_tool(tool, params=None, input_artifact_ids=None, origin="manual", cas
     )
     ts = db.now()
     resource_class, memory_mb = submission_resources(tool, prepared)
+    _ignore_timeout, disable_mem = _case_tool_limits(prepared["case_id"])
+    if disable_mem:
+        memory_mb = 0
     run_id = db.execute(
         "INSERT INTO runs(case_id,dropzone_id,evidence_id,origin,job_id,tool,params_json,inputs_json,"
         "status,started_at,queued_at,resource_class,memory_mb,scope_path) "
@@ -400,29 +425,6 @@ def _error_result(run_id, tool, case_id, error, evidence_id=None, action_summary
          json.dumps(result, default=str), run_id),
     )
     return result
-
-
-def _requeue_optimistic_light(run_id, tool, row, prepared, oom_killed, exit_code):
-    if (row.get("resource_class") or "normal") != "light":
-        return False
-    if tool not in OPTIMISTIC_LIGHT_TOOLS:
-        return False
-    if int(row.get("resource_retry") or 0) >= 1:
-        return False
-    if not (oom_killed or exit_code == 137):
-        return False
-    target_mem = int(prepared.get("memory_mb") or 2048)
-    dz_dir = prepared.get("dz_dir")
-    if dz_dir is not None:
-        shutil.rmtree(Path(dz_dir) / "output" / f"run_{int(run_id)}", ignore_errors=True)
-    ts = db.now()
-    db.execute(
-        "UPDATE runs SET status='queued', resource_class='normal', memory_mb=?, "
-        "resource_retry=COALESCE(resource_retry,0)+1, worker_id=NULL, queued_at=?, started_at=?, "
-        "ended_at=NULL, duration_s=NULL, exit_code=NULL, stdout_path=NULL, error=?, result_json=NULL WHERE id=?",
-        (target_mem, ts, ts, "OOM in optimistic light attempt; requeued normal", int(run_id)),
-    )
-    return True
 
 
 def _execute_queued_run_once(run_id, worker_id="tool-worker"):
@@ -494,6 +496,7 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
             scratch_dir.mkdir(parents=True, exist_ok=True)
             volumes[str(scratch_dir)] = {"bind": "/scratch", "mode": "rw"}
 
+        cpus = float(manifest.get("cpus", config.DEFAULT_CPUS))
         env = {
             "HOME": "/tmp", "TMPDIR": "/tmp", "PYTHONDONTWRITEBYTECODE": "1",
             "LANG": "C.UTF-8", "TOOL_PARAMS_JSON": json.dumps(p, default=str),
@@ -508,12 +511,29 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
                 "THOR_BIN": getattr(config, "THOR_BINARY", ""),
             })
         env.update({str(k): str(v) for k, v in (manifest.get("env") or {}).items()})
+        # Resource policy is enforced by the runner, not tool-specific env.
+        env["TOOL_CPUS"] = str(cpus)
 
-        run_memory_mb = int(row.get("memory_mb") or 0)
-        memory = f"{run_memory_mb}m" if run_memory_mb > 0 else manifest.get("memory", config.DEFAULT_MEMORY)
-        cpus = float(manifest.get("cpus", config.DEFAULT_CPUS))
+        ignore_timeout, disable_mem = _case_tool_limits(case_id)
+        stored_memory_mb = int(row.get("memory_mb") or 0)
+        manifest_memory_mb = _memory_mb(manifest.get("memory", config.DEFAULT_MEMORY))
+        # Resolve memory from the current manifest at execution time so a queued
+        # run picks up manifest changes before launch. The per-case checkbox can
+        # disable Docker memory caps for every tool, including THOR and Plaso.
+        if disable_mem:
+            run_memory_mb = 0
+            memory = None
+        else:
+            run_memory_mb = manifest_memory_mb or stored_memory_mb
+            memory = f"{run_memory_mb}m" if run_memory_mb > 0 else manifest.get("memory", config.DEFAULT_MEMORY)
+        if run_memory_mb != stored_memory_mb:
+            try:
+                db.execute("UPDATE runs SET memory_mb=? WHERE id=?", (run_memory_mb, int(run_id)))
+            except Exception:
+                pass
+        memory_label = memory or "unlimited"
         timeout_raw = manifest.get("timeout", config.DEFAULT_TIMEOUT)
-        timeout = 0 if timeout_raw in (None, 0, "0", "") else int(timeout_raw)
+        timeout = 0 if (ignore_timeout or timeout_raw in (None, 0, "0", "")) else int(timeout_raw)
         tmpfs_size = manifest.get("tmpfs", "1g")
         network_mode = "bridge" if manifest.get("network") == "bridge" else "none"
         cpu_shares = manifest.get("cpu_shares")
@@ -532,7 +552,6 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
             hc = dict(
                 binds=volumes,
                 tmpfs={"/tmp": f"rw,size={tmpfs_size},uid=1000,gid=1000,exec"},
-                mem_limit=memory,
                 nano_cpus=int(cpus * 1e9),
                 network_mode=network_mode,
                 read_only=True,
@@ -541,6 +560,8 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
                 pids_limit=256,
                 shm_size=256 * 1024 * 1024,
             )
+            if memory:
+                hc["mem_limit"] = memory
             if cpu_shares:
                 hc["cpu_shares"] = int(cpu_shares)
             if blkio_weight:
@@ -561,27 +582,35 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
             container = cli.inspect_container(code["Id"])
             cid = code["Id"]
             cli.start(cid)
+            wait_timed_out = False
             try:
                 if timeout > 0:
                     res = cli.wait(cid, timeout=timeout)
                 else:
                     res = cli.wait(cid)
                 exit_code = res.get("StatusCode", 1)
-            except requests.exceptions.ReadTimeout:
-                try:
-                    cli.kill(cid)
-                except DockerException:
-                    pass
+            except requests.exceptions.Timeout:
+                wait_timed_out = True
                 exit_code = 124
                 status = "timeout"
                 error = f"Timed out after {timeout}s"
+            if wait_timed_out:
+                try:
+                    cli.kill(cid)
+                except Exception:
+                    pass
             try:
                 inspected = cli.inspect_container(cid) or {}
                 oom_killed = bool((inspected.get("State") or {}).get("OOMKilled"))
             except Exception:
                 oom_killed = False
-            logs = cli.logs(cid, stdout=True, stderr=True)
-            log_text = logs.decode("utf-8", errors="replace") if isinstance(logs, bytes) else str(logs)
+            try:
+                logs = cli.logs(cid, stdout=True, stderr=True)
+                log_text = logs.decode("utf-8", errors="replace") if isinstance(logs, bytes) else str(logs)
+            except Exception as exc:
+                log_text = f"[runner] failed to read container logs: {exc}"
+                if status != "timeout" and error is None:
+                    error = f"Failed to read container logs: {exc}"
         except ImageNotFound:
             exit_code = None
             status = "error"
@@ -605,15 +634,10 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
 
         if status == "done" and exit_code not in (0, None):
             status = "error"
-            if not error:
+            if oom_killed or exit_code == 137:
+                error = f"Out of memory: exceeded container memory limit ({memory_label})"
+            elif not error:
                 error = f"Tool exited with code {exit_code}"
-
-        if _requeue_optimistic_light(run_id, tool, row, prepared, oom_killed, exit_code):
-            return {
-                "run_id": run_id, "tool": tool, "status": "queued",
-                "error": "OOM in optimistic light attempt; requeued normal",
-                "requeued": True, "resource_retry": int(row.get("resource_retry") or 0) + 1,
-            }
 
         log_path = run_out / "_stdout.log"
         try:
@@ -791,10 +815,10 @@ def refresh_knowledge_db(force=False, case_id=None, dropzone_id=None, job_id=Non
         return {"status": "error", "error": "refresh_knowledge_db requires a case/dropzone context"}
     params = {"action": "refresh", "force": bool(force)}
     run_id = db.execute(
-        "INSERT INTO runs(case_id,dropzone_id,origin,job_id,tool,params_json,inputs_json,status,started_at,action_summary) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO runs(case_id,dropzone_id,origin,job_id,tool,params_json,inputs_json,status,started_at,"
+        "action_summary,resource_class,memory_mb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (case_id, dropzone_id, "knowledge", job_id, "knowledge", json.dumps(params, default=str),
-         "[]", "running", db.now(), "Refresh offline knowledge database (KEV/NVD/ATT&CK)"),
+         "[]", "running", db.now(), "Refresh offline knowledge database (KEV/NVD/ATT&CK)", "light", 0),
     )
     t0 = time.time()
     result = update_knowledge_direct(force=force)

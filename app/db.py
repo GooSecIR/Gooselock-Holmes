@@ -1,8 +1,21 @@
 import fcntl
+import logging
+import os
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 
 from . import config
+
+log = logging.getLogger("dfir.db")
+_DB_CONNECT_ATTEMPTS = max(1, int(os.environ.get("DFIR_DB_CONNECT_ATTEMPTS", "6")))
+_DB_CONNECT_RETRY_SECONDS = max(0.01, float(os.environ.get("DFIR_DB_CONNECT_RETRY_SECONDS", "0.2")))
+_DB_TRANSIENT_ERRORS = (
+    "unable to open database file",
+    "database is locked",
+    "database table is locked",
+    "disk i/o error",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cases (
@@ -11,6 +24,8 @@ CREATE TABLE IF NOT EXISTS cases (
     status TEXT NOT NULL DEFAULT 'created',
     summary TEXT,
     analysis_max_steps INTEGER,
+    ignore_tool_timeout INTEGER NOT NULL DEFAULT 1,
+    disable_tool_memory_limit INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -92,7 +107,10 @@ CREATE TABLE IF NOT EXISTS findings (
     description TEXT NOT NULL DEFAULT '',
     rationale TEXT NOT NULL DEFAULT '',
     events_json TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    retracted_reason TEXT,
+    updated_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS agent_messages (
@@ -180,6 +198,17 @@ CREATE TABLE IF NOT EXISTS chat_tool_calls (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_tool_calls_chat ON chat_tool_calls(chat_id);
 
+CREATE TABLE IF NOT EXISTS analysis_attempts (
+    job_id INTEGER PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    steps INTEGER,
+    calls_json TEXT NOT NULL DEFAULT '[]',
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_attempts_case ON analysis_attempts(case_id, job_id);
+
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
@@ -193,11 +222,33 @@ def now():
 
 def connect():
     config.ensure_dirs()
-    conn = sqlite3.connect(config.DB_PATH, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    last_exc = None
+    for attempt in range(_DB_CONNECT_ATTEMPTS):
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH, timeout=30)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            return conn
+        except sqlite3.OperationalError as exc:
+            last_exc = exc
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            msg = str(exc).lower()
+            transient = any(x in msg for x in _DB_TRANSIENT_ERRORS)
+            if not transient or attempt + 1 >= _DB_CONNECT_ATTEMPTS:
+                raise
+            delay = min(2.0, _DB_CONNECT_RETRY_SECONDS * (2 ** attempt))
+            log.warning("SQLite open/init failed (%s); retrying in %.2fs (%d/%d)",
+                        exc, delay, attempt + 1, _DB_CONNECT_ATTEMPTS)
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+    return None
 
 
 def init_db():
@@ -219,6 +270,14 @@ def _init_db_unlocked():
                 conn.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
         if "job_id" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN job_id INTEGER")
+        finding_cols = {r[1] for r in conn.execute("PRAGMA table_info(findings)").fetchall()}
+        for col, ddl in (
+            ("status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("retracted_reason", "TEXT"),
+            ("updated_at", "TEXT"),
+        ):
+            if col not in finding_cols:
+                conn.execute(f"ALTER TABLE findings ADD COLUMN {col} {ddl}")
         for col, ddl in (
             ("queued_at", "TEXT"),
             ("resource_class", "TEXT NOT NULL DEFAULT 'normal'"),
@@ -233,6 +292,11 @@ def _init_db_unlocked():
         case_cols = {r[1] for r in conn.execute("PRAGMA table_info(cases)").fetchall()}
         if "analysis_max_steps" not in case_cols:
             conn.execute("ALTER TABLE cases ADD COLUMN analysis_max_steps INTEGER")
+        for col in ("ignore_tool_timeout", "disable_tool_memory_limit"):
+            if col not in case_cols:
+                # Existing cases predate these options; keep their behavior
+                # unchanged (limits enabled) when migrating.
+                conn.execute(f"ALTER TABLE cases ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
         art_cols = {r[1] for r in conn.execute("PRAGMA table_info(artifacts)").fetchall()}
         if "evidence_id" not in art_cols:
             conn.execute("ALTER TABLE artifacts ADD COLUMN evidence_id INTEGER")
@@ -316,7 +380,8 @@ def set_meta(key, value):
     )
 
 
-def create_case(title, statement="", dropzone_name="dz-001", analysis_max_steps=None):
+def create_case(title, statement="", dropzone_name="dz-001", analysis_max_steps=None,
+                ignore_tool_timeout=True, disable_tool_memory_limit=True):
     ts = now()
     if analysis_max_steps is None:
         analysis_max_steps = getattr(config, "LLM_MAX_STEPS", 45)
@@ -330,8 +395,10 @@ def create_case(title, statement="", dropzone_name="dz-001", analysis_max_steps=
         n = (int(row["id"]) + 1) if row else 1
         cid = f"{n:06d}"
         conn.execute(
-            "INSERT INTO cases(id,title,status,analysis_max_steps,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-            (cid, title.strip() or "Untitled case", "created", analysis_max_steps, ts, ts),
+            "INSERT INTO cases(id,title,status,analysis_max_steps,ignore_tool_timeout,"
+            "disable_tool_memory_limit,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (cid, title.strip() or "Untitled case", "created", analysis_max_steps,
+             int(bool(ignore_tool_timeout)), int(bool(disable_tool_memory_limit)), ts, ts),
         )
         cur = conn.execute(
             "INSERT INTO dropzones(case_id,name,statement,ingest_status,created_at) VALUES(?,?,?,?,?)",
@@ -570,24 +637,17 @@ def case_has_active_writer(case_id, exclude_job_id=None):
     return one(sql + " LIMIT 1", tuple(params)) is not None
 
 
-def claim_eligible_run(resource_class, available_mb, worker_id="tool-worker"):
-    """Atomically claim the oldest queued run in a class that fits available memory."""
+def claim_eligible_run(resource_class, worker_id="tool-worker"):
+    """Atomically claim the oldest queued run in one exact resource class."""
     worker_id = str(worker_id)
     ts = now()
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            rows = conn.execute(
-                "SELECT * FROM runs WHERE status='queued' AND COALESCE(resource_class,'normal')=? ORDER BY id",
+            chosen = conn.execute(
+                "SELECT * FROM runs WHERE status='queued' AND COALESCE(resource_class,'normal')=? ORDER BY id LIMIT 1",
                 (resource_class,),
-            ).fetchall()
-            chosen = None
-            for raw in rows:
-                row = dict(raw)
-                mem = int(row.get("memory_mb") or 0)
-                if mem <= max(0, int(available_mb)):
-                    chosen = row
-                    break
+            ).fetchone()
             if chosen is None:
                 conn.commit()
                 return None

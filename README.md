@@ -75,7 +75,7 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 - `/tools` — page listing all registered tools available to the server: availability badge (Docker image present), image, description,
   parameters, memory/CPU/timeout limits, network and evidence-mount flags.
 - **Gentle refreshes:** htmx fragment swaps now preserve page/container scroll, focus/selection, form drafts, and open `<details>`; identical fragments are skipped via `X-DFIR-Fragment-Hash`. Chat/actions/sessions refresh functions preserve message/card scroll and expanded tool/action details. Polls pause while the tab is hidden.
-- `/queue` — live execution dashboard: job-worker occupancy, light/normal tool lanes with memory budget, actual queued/running tool calls and wait reasons, shared LLM gate usage, queued jobs, planned forecast, and collapsible job/tool history;
+- `/queue` — live execution dashboard: job-worker occupancy, three fixed tool queues (light/normal/io-heavy) with slot capacity, actual queued/running tool calls and wait reasons, shared LLM gate usage, queued jobs, planned forecast, and collapsible job/tool history;
   includes a collapsible "Job history" of the last 50 completed/failed jobs. Auto-refreshes (htmx, `show:none`) only while work exists.
   All htmx swaps use `outerHTML show:none focus-scroll:false` so polling never scrolls the page/jumps to the top.
 - `/cases/<id>` — **tabs** persist across case pages (Overview, Evidence, Runs, Sessions, Timeline, Agent log). Header includes an Analyze/Re-analyze/Retry full analysis control with a state hint: auto-analysis enabled, clickable queue after ingest, active analysis disabled, and complete fresh retry after gateway/analysis failure:
@@ -90,11 +90,12 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
   - Case-scoped tables use vendored Tabulator v6.3.1 (no CDN/build) via JSON APIs (`/api/cases`, `/api/cases/<id>/evidence`,
     `/api/cases/<id>/timeline`, `/api/cases/<id>/sessions`), responsive column hiding for laptop widths, server-side paging/sort/filter.
 - `/cases/<id>/process` — **Process tab**: Mermaid flowchart (vendored `static/vendor/mermaid.min.js`, no CDN) generated server-side
-  (`app/process_graph.py`) showing per-evidence units in 5 phase subgraphs: 1. Evidence uploads + archive extraction, 2. Per-evidence
-  ingest tools (tree summaries, Dissect/EVTX extraction, Chainsaw/Hayabusa, Plaso, automatic scoped THOR for applicable non-image
-  evidence, optional THOR scratch path for images), 3. Combined timeline + analysis context joins, 4. Agent investigation (distinct
-  agent/manual tools grouped chronologically), 5. Outputs. Drag to pan, wheel/buttons to zoom, double-click/Reset to fit; nodes styled
-  done/running/planned(dashed)/error/combined and auto-refresh while the pipeline is busy.
+  (`app/process_graph.py`) in 5 phase subgraphs: 1. **Ingest by evidence**, with one nested sub-box per evidence unit containing its
+  source/extraction and tools (tree summaries, Dissect/EVTX extraction, Chainsaw/Hayabusa, Plaso, automatic scoped THOR for applicable
+  non-image evidence, optional THOR scratch path for images), 2. Combined timeline + analysis context joins, 3. Agent investigation
+  (distinct agent/manual tools grouped chronologically), 4. **Analysis review and revision** (deterministic coverage scan, reviewer
+  passes, revision budgets, unresolved gaps), 5. Outputs. Drag to pan, wheel/buttons to zoom, double-click/Reset to fit; nodes
+  styled done/running/planned(dashed)/error/combined and auto-refresh while the pipeline is busy.
 - `/cases/<id>/timeline` — **defaults to AI-flagged** stream view; tabs: AI-flagged / Detections (chainsaw, hayabusa, thor-lite or
   high/critical levels) / All events; filter row: search, host, user, tool dropdown, session time range. **Stream** view groups events by
   UTC day with a time rail, compact badges (tool/level/source/host/user/IP/event), finding highlight, truncated message, and lazy
@@ -122,20 +123,31 @@ Security notes: the container binds `0.0.0.0` inside the Docker network by defau
 | `DFIR_LLM_SUMMARY_MODEL` | `qwen3.8-flash` | Final case summary model (defaults to `DFIR_LLM_MODEL`) |
 | `DFIR_LLM_BASE_URL` | `https://opencode.ai/inference/go/openai/v1` | OpenAI-compatible endpoint (later vLLM/Spark) |
 | `DFIR_LLM_MAX_STEPS` | `45` | Default case LLM analysis step budget; overridable per case at creation |
-| `DFIR_LLM_IDLE_TIMEOUT` | `90` | Retry an LLM request when no response/tokens arrive for this many seconds |
+| `DFIR_LLM_IDLE_TIMEOUT` | `90` | Retry an LLM request when no response/chunk arrives for this many seconds |
 | `DFIR_LLM_MAX_RETRIES` | `3` | Maximum attempts per LLM request on idle timeout/transient HTTP errors |
+| `DFIR_LLM_STREAM` | `1` | Use SSE streaming for `/chat/completions`; reassembles content/tool-call deltas into the normal response shape |
 | `DFIR_JOB_WORKERS` | `3` | Number of parallel durable workflow/job workers started by `start.sh` |
 | `DFIR_JOB_LEASE_SECONDS` | `90` | Job worker lease; stale jobs are recovered only after lease expiry |
 | `DFIR_JOB_HEARTBEAT_SECONDS` | `10` | How often an active job worker renews its lease |
 | `DFIR_MAX_LLM_CONCURRENCY` | `3` | Global cross-process limit on simultaneous in-flight LLM HTTP requests |
 | `DFIR_ACTION_NARRATOR_WORKERS` | `2` | Parallel narrator LLM batches per narration job (shares the global LLM gate) |
-| `DFIR_TOOL_MEMORY_BUDGET_MB` | `4096` | Global memory reservation budget for concurrent Docker tool lanes |
-| `DFIR_OPTIMISTIC_TOOL_MEMORY_MB` | `1024` | Initial light-lane reservation for `duckdb`/`pandas`; OOM/SIGKILL retries once in the normal lane |
-| `DFIR_LIGHT_TOOL_CONCURRENCY` | `4` | Max parallel local read-only tool calls within one agent turn |
+| `DFIR_TOOL_LIGHT_WORKERS` | `2` | Fixed Light queue slots in the single tool-worker process |
+| `DFIR_TOOL_NORMAL_WORKERS` | `1` | Fixed Normal queue slots in the single tool-worker process |
+| `DFIR_TOOL_IO_HEAVY_WORKERS` | `1` | Fixed IO-heavy queue slots (Plaso + THOR); raise to 2 to let both run concurrently |
+| `DFIR_LIGHT_TOOL_CONCURRENCY` | `4` | Max parallel local read-only tool calls within one agent turn (not Docker queue slots) |
 | `DFIR_TOOL_SUMMARY_ENABLED` | `1` | One-line action/result summary per tool run |
 | `DFIR_TOOL_SUMMARY_MODEL` | `qwen3.8-flash` | Model for tool result one-liners (defaults to `DFIR_LLM_MODEL`) |
 | `DFIR_SESSION_LLM_ENABLED` | `1` | LLM labels/summaries for sessions |
 | `DFIR_AUTO_ANALYZE` | `1` | Default state of the new-case auto-analysis checkbox; if checked, queue `analysis` after ingest succeeds |
+| `DFIR_ANALYSIS_REVIEWER_ENABLED` | `1` | Run deterministic coverage scan + read-only reviewer + revision loop after the main analysis draft |
+| `DFIR_ANALYSIS_REVIEWER_MODEL` | `DFIR_LLM_MODEL` | Model for the reviewer passes |
+| `DFIR_ANALYSIS_REVIEWER_MAX_PASSES` | `3` | Maximum reviewer passes (review → revise → verify; stops early if blocking gap count does not decrease) |
+| `DFIR_ANALYSIS_REVIEWER_MAX_GAPS` | `10` | Maximum reviewer gaps per pass |
+| `DFIR_ANALYSIS_REVIEWER_TOOL_STEPS` | `4` | Read-only reviewer tool steps per pass |
+| `DFIR_ANALYSIS_REVIEWER_REVISION_BASE_STEPS` | `10` | Base revision steps when critical/important gaps exist |
+| `DFIR_ANALYSIS_REVIEWER_REVISION_PER_GAP_STEPS` | `5` | Extra revision steps per critical/important gap |
+| `DFIR_ANALYSIS_REVIEWER_REVISION_MULTI_EVIDENCE_BONUS` | `5` | Extra revision steps when the case has multiple evidence units |
+| `DFIR_ANALYSIS_REVIEWER_REVISION_MAX_STEPS` | `50` | Maximum total revision steps across all reviewer rounds |
 | `DFIR_KNOWLEDGE_AUTO_UPDATE_ON_NEW_CASE` | `1` | Queue a `knowledge_refresh` job when a new case is created |
 | `DFIR_KNOWLEDGE_REFRESH_MAX_AGE_HOURS` | `24` | Only re-download feeds older than this |
 | `DFIR_SESSION_LLM_MODEL` | `qwen3.8-flash` | Model for session labels/summaries (defaults to `DFIR_LLM_MODEL`) |
@@ -155,17 +167,37 @@ All LLM paths default to `DFIR_LLM_MODEL` (`qwen3.8-flash`). The separate model 
 environment overrides if a deployment wants a different model for summaries or narration later.
 
 Concurrency model: durable `jobs` run on parallel job workers; jobs enqueue Docker tool calls in the
-`runs` table for a single tool-worker process with separate **light** and **normal** lanes. Light
-container tools are `knowledge`, `cve-research`, `cyberchef`, `db-reader`, and `dissect`; everything else
-is normal. One normal container runs at a time; a light container may run alongside it when
-both fit in `DFIR_TOOL_MEMORY_BUDGET_MB` (~4 GiB default; total 2–3 GiB per normal tool). Local read-only
-tools (`sql_query`, `list_evidence`, `read_artifact`, `read_run_log`) run directly in the job and can run
-in parallel within one LLM turn. `duckdb` and `pandas` optimistically start in the light lane with a
-1 GiB reservation/Docker limit; if the container is OOM-killed (or exits 137), the same run is cleared and
-requeued once in the normal lane at its full manifest memory (2 GiB), without restarting the job. Same-case writer jobs serialize; `chat_turn` remains read-only while
-analysis runs and fails its Docker tool call fast with "case busy" if it would mutate an actively-written
-case. The tool executor keeps one normal container at a time on this host. Test runs use
-`DFIR_TOOL_INLINE=1` only to execute tools synchronously without a separate tool-worker process.
+`runs` table for a single tool-worker process with **three fixed queues** and no borrowing:
+
+- **Light:** `knowledge`, `cve-research`, `cyberchef`, `db-reader`, `duckdb`, `pandas`
+- **Normal:** all Dissect modules (`dissect`, `dissect-fs`, `dissect-bundle`) and all other tools except `plaso` and `thor-lite`
+- **IO-heavy:** `plaso` and `thor-lite`
+
+Each queue claims only its exact `resource_class`, oldest-first; an empty queue leaves its slots idle. Default
+slots are `2 / 1 / 1`; set `DFIR_TOOL_IO_HEAVY_WORKERS=2` on a large-memory host to let THOR and Plaso coexist, and the 40-core deployment can use `DFIR_TOOL_LIGHT_WORKERS=10`,
+`DFIR_TOOL_NORMAL_WORKERS=5`, and `DFIR_TOOL_IO_HEAVY_WORKERS=3`. There is **no global memory budget** and
+no optimistic OOM retry. By default, container memory limits use each manifest `memory` as the hard `mem_limit`; exceeding
+it fails the run with an out-of-memory error. The per-case New Case checkboxes can instead ignore timeouts and disable Docker memory limits for all tools (including THOR and Plaso) on large-memory hosts. Local read-only tools (`sql_query`, `list_evidence`,
+`read_artifact`, `read_run_log`) run directly in the job and can run in parallel within one LLM turn.
+Same-case writer jobs serialize; `chat_turn` remains read-only while analysis runs and fails its Docker tool
+call fast with "case busy" if it would mutate an actively-written case. Test runs use `DFIR_TOOL_INLINE=1`
+only to execute tools synchronously without a separate tool-worker process.
+
+Analysis reviewer: after the main analyst produces a draft, a **non-LLM deterministic coverage scan** compares
+findings citations against the case timeline (uncited high-signal events, counts by source/user/IP/date,
+failed-login clusters, and summary entities not present in findings). A **read-only reviewer** then checks the
+coverage report, findings, draft, and evidence/run summary; it may use only `sql_query`, `list_evidence`,
+`read_artifact`, and `read_run_log`, and returns structured `critical`/`important`/`minor` gaps. The reviewer
+must classify every deterministic coverage-checklist key in `coverage_review` as `documented`, `benign`,
+`out_of_scope`, or `missing`; missing/unclassified items become mandatory coverage gaps with stable keys.
+If critical/important gaps exist, the main analyst gets a revision loop whose budget is
+`min(50, 10 + 5 × critical_or_important_gaps + (5 if multiple evidence units))` total steps. Up to three
+reviewer passes run; an additional revision pass stops early when the blocking-gap count does not decrease,
+and previous gaps are supplied to the next pass with stable keys. Minor or unresolved gaps are reported in
+the final summary's **Confidence & gaps**.
+Findings can be corrected with analysis-only `update_finding` and `retract_finding`; retracted findings are
+excluded from active lists, timeline flags, and summaries. Reviewer rounds are recorded in `agent_messages`
+under `/agent-log`. Reviewer failures or invalid JSON fail open and do not fail the analysis.
 
 ## Architecture / Layout
 ```
@@ -178,10 +210,11 @@ platform/
     ingest.py     Tier-1: 7z extraction, generic timeline extractors (CSV/TSV/XLSX/JSON/JSONL/tabular AAP, web access logs,
                   text logs, filesystem mtimes), chainsaw/hayabusa/plaso/thor normalization, dissect-bundle, sessions rebuild
     timeline.py   per-case DuckDB events (incl. src_ip), filters, read-only SQL, flagged_map, sessions + LLM enrichment
-    agent.py      LLM loop + tools; findings-aware summary; sessions rebuild at end
-    llm.py        OpenAI-compatible client (OpenCode Go headers, retries)
+    agent.py      LLM loop + tools; findings-aware summary; revision loop; sessions rebuild at end
+    analysis_review.py Deterministic coverage scan + read-only reviewer + gap/revision helpers
+    llm.py        OpenAI-compatible streaming client (SSE reassembly, OpenCode Go headers, per-chunk idle timeout, retries)
     worker.py     Parallel SQLite job worker (atomic claim, heartbeat, case writer rules)
-    tool_worker.py Tool executor with light/normal lanes and memory budget
+    tool_worker.py Tool executor with fixed light/normal/io-heavy queue slots
     templates/, static/
   tools/<tool>/   Dockerfile + manifest.json (+ scripts); shared eztools, dissect, knowledge images etc.
   tools/knowledge/  build_db.py + data/knowledge.db + README (offline KEV/ATT&CK/NVD build)
@@ -199,7 +232,7 @@ heavy tools require explicit scope. Optional THOR image runs add an ephemeral `/
 |---|---|---|
 | 7z | dfir-tool-7z | archive extraction (auto in ingest); optional `password` parameter for encrypted archives (KAPE/collection archives often use password `infected`, which users may forget to pass) |
 | ripgrep / strings | dfir-tool-ripgrep / strings | content regex search / printable strings |
-| duckdb | dfir-tool-duckdb | SQL over xlsx/csv/tsv/json/parquet/sqlite evidence files as views |
+| duckdb | dfir-tool-duckdb | SQL over xlsx/csv/tsv/json/parquet/sqlite evidence files as views; optional `save_format=csv|parquet` exports the full filtered result as an artifact |
 | pandas | dfir-tool-pandas | custom pandas/numpy script over csv/xlsx/json |
 | db-reader | dfir-tool-db-reader | SQLite schema/list/read-only SELECT |
 | dissect / dissect-bundle | dfir-tool-dissect | single target-query function / curated KAPE bundle of ~19 functions (host, users, applications, services, runkeys, startupinfo, shimcache, userassist, prefetch, recentdocs, powershell history, browser history/downloads, amcache, webserver logs); reads E01/raw disk images directly |

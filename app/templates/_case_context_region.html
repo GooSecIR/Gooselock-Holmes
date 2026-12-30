@@ -1,5 +1,6 @@
 <h2 id="analyst-context">Analyst context ({{ context_notes|length }})</h2>
-<div class="card context-notes-card">
+<details class="card context-notes-card" data-preserve-open="analyst-context">
+  <summary class="context-summary">Show analyst context &amp; add note</summary>
   <form method="post" action="/cases/{{ case.id }}/context">
     <label for="context-note">Add context / instructions for the LLM</label>
     <textarea id="context-note" name="note" rows="3" required maxlength="8000" placeholder="e.g. The ZIP password is …; the WordPress site is a training fixture; focus first on the O365 tenant."></textarea>
@@ -34,4 +35,4 @@
   {% else %}
   <div class="empty" style="margin-top:10px;">No analyst context added yet.</div>
   {% endif %}
-</div>
+</details>

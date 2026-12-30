@@ -1,9 +1,13 @@
 import contextvars
 import json
+import logging
+import re
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import config, db, jobctx, llm, runner, timeline
+from . import analysis_review, config, db, jobctx, llm, runner, timeline
 
+log = logging.getLogger("dfir.agent")
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 
 TOOLS_SPEC = [
@@ -104,7 +108,43 @@ TOOLS_SPEC = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_finding",
+            "description": "Update an existing active finding when review identifies missing proof, unclear wording, or a better evidence basis. Only provide the fields that need changing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "finding_id": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "severity": {"type": "string", "enum": SEVERITIES},
+                    "description": {"type": "string"},
+                    "rationale": {"type": "string"},
+                    "event_ids": {"type": "array", "items": {"type": "integer"}},
+                },
+                "required": ["finding_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "retract_finding",
+            "description": "Retract a duplicate or unsupported finding while preserving an audit reason. Use only during analysis revision.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "finding_id": {"type": "integer"},
+                    "reason": {"type": "string", "description": "Why this finding is being retracted"},
+                },
+                "required": ["finding_id", "reason"],
+            },
+        },
+    },
 ]
+
+ANALYSIS_ONLY_TOOLS = frozenset({"add_finding", "update_finding", "retract_finding"})
 
 
 def _redact(text):
@@ -116,6 +156,18 @@ def _redact(text):
             text = text.replace(key, "[REDACTED]")
     except Exception:
         pass
+    return text
+
+
+def _strip_summary_preamble(text):
+    """Drop chatty preambles before the first Markdown heading, if one exists."""
+    text = (text or "").strip()
+    if not text:
+        return text
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*#{1,3}\s+\S", line):
+            return "\n".join(lines[idx:]).strip()
     return text
 
 
@@ -210,16 +262,17 @@ Rules:
 - Prefer targeted, cheap actions. Use the pre-executed Tier-1 results before re-running heavy tools.
 - All times are UTC unless evidence indicates otherwise.
 - When a search returns too much, narrow it (filter, count, sample) instead of dumping everything.
-- Record important conclusions with add_finding as soon as they are confirmed (do not save them all for the end); flag key timeline event IDs so the AI-filtered timeline view works.
+- Record important conclusions with add_finding as soon as they are confirmed (do not save them all for the end); flag key timeline event IDs so the AI-filtered timeline view works. Use update_finding to repair unclear or weakly supported findings and retract_finding for duplicates or unsupported findings when needed.
 - All evidence and timeline data is available offline; do NOT try to browse arbitrary websites. For CVE / KEV / MITRE ATT&CK lookups use the offline `knowledge` tool. If a specific CVE needs advisory links/IOCs, use `cve-research` with only the CVE ID (and follow-up URLs it returned) — never put evidence content in its arguments.
 - Be efficient with your step budget: typical investigations should finish within ~15-20 tool rounds.
 - Evidence is organized into independent evidence units. Heavy tools (thor-lite, plaso, chainsaw, hayabusa, dissect, dissect-fs, dissect-bundle) must be scoped to one evidence unit via `evidence_id` and/or explicit input artifact IDs; never scan all evidence files as one folder. Use the evidence units list and the tree summary artifacts prepared during ingest before extracting or re-running heavy tools.
 - Disk and filesystem images (.e01/.ex01/.raw/.dd/.img/.vmdk/.vhd/.vhdx/.ext4/.xfs/.iso and similar) are NOT archives: never use 7z on them. Dissect reads them directly. Pass the image artifact id to `dissect` for target-query artifact functions, and use `dissect-fs` to list, walk, stat, cat or extract files from the image filesystem (e.g. operation=extract with path=c:/Windows/System32/config/SAM or c:/Users/Alice/Desktop/*; extracted files become artifacts). For extracted KAPE/host directories use `dissect-fs` the same way.
 - SQL dumps: for MySQL/MariaDB `.sql` dumps use `mysql-dump`; for PostgreSQL `.sql` or custom `PGDMP` dumps use `pg-dump`. Pass the dump artifact as input; omit `sql` to list databases/tables/columns, or pass one read-only SELECT/WITH/SHOW/DESCRIBE/EXPLAIN query. These import into ephemeral local DBs and clean up scratch. If repeated queries are likely, set `persist=true`: the tool also outputs `dump_snapshot.sqlite` (+ `dump_snapshot.json` table mapping) which you can query repeatedly via `db-reader`/`duckdb` without re-importing.
+- For large tabular evidence, prefer SQL over pandas: use `duckdb` for CSV/TSV/Parquet/JSON/XLSX with WHERE/aggregates (and `save_format=csv` when you need a filtered artifact for pandas), `db-reader` for SQLite, and `sql_query` for the case timeline. Avoid passing large CSV/JSON/DB files directly to `pandas`; use `list_evidence` to check artifact sizes first.
 - OCR (`ocr`) is an optional LLM-decided tool for image-only/scanned PDFs and standalone images (Tesseract, default `eng+deu`). It is never automatic; call it when text in an image/scanned PDF matters. It writes `/output/ocr.txt` and `/output/ocr.json` as artifacts.
 - {config.THOR_LABEL} is an optional deep scanner (YARA/Sigma/IOC; tool id `thor-lite`). It is a valid tool when its coverage would help, even though it costs cycles; it is not required or preferred by default. For a disk image, pass the image artifact id to `thor-lite`: the container extracts the filesystem into ephemeral scratch, scans it, returns only THOR outputs, and discards the scratch afterwards. For extracted directory evidence, THOR scans that evidence's scoped directory directly.
-- Only the listed callable functions (list_evidence, run_tool, sql_query, read_run_log, read_artifact, add_finding) may be called directly. Every tool in AVAILABLE TOOLS (including knowledge, dissect, dissect-fs, cyberchef) MUST be invoked via run_tool with {{"tool": "<name>", "params": {{...}}}}.
-- When done, reply with your final draft incident summary (no tool calls): what happened, key timeline events, affected hosts/users, indicators, confidence and evidence gaps. Use compact Markdown: at most one blank line between sections, NO blank lines between bullet items, and short tight sections.
+- Only the listed callable functions (list_evidence, run_tool, sql_query, read_run_log, read_artifact, add_finding, update_finding, retract_finding) may be called directly. Every tool in AVAILABLE TOOLS (including knowledge, dissect, dissect-fs, cyberchef) MUST be invoked via run_tool with {{"tool": "<name>", "params": {{...}}}}.
+- When done, reply with your final draft incident summary (no tool calls): what happened, key timeline events, affected hosts/users, indicators, confidence and evidence gaps. Use compact Markdown: at most one blank line between sections, NO blank lines between bullet items, and short tight sections. Start directly with the report's first Markdown heading; do not add a preamble such as "Here is my summary".
 
 AVAILABLE TOOLS (run via run_tool; use list_evidence to browse artifacts):
 {_catalog_text()}
@@ -250,7 +303,11 @@ def _execute_tool(case_id, dz, name, args):
             "SELECT id,origin,tool,status,exit_code,error,started_at,duration_s FROM runs WHERE dropzone_id=? ORDER BY id DESC LIMIT 30",
             (dz["id"],),
         )
-        findings = db.query("SELECT id,title,severity,description,rationale,events_json FROM findings WHERE case_id=? ORDER BY id", (case_id,))
+        findings = db.query(
+            "SELECT id,title,severity,description,rationale,events_json FROM findings "
+            "WHERE case_id=? AND COALESCE(status,'active')='active' ORDER BY id",
+            (case_id,),
+        )
         return {"dropzone": dz["name"], "total_artifacts": total, "artifacts": arts, "runs": runs, "findings": findings}
 
     if name == "run_tool":
@@ -344,11 +401,69 @@ def _execute_tool(case_id, dz, name, args):
         except Exception:
             events = []
         fid = db.execute(
-            "INSERT INTO findings(case_id,run_id,title,severity,description,rationale,events_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO findings(case_id,run_id,title,severity,description,rationale,events_json,created_at,status,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
             (case_id, args.get("run_id"), title or "Finding", severity, str(args.get("description") or ""),
-             str(args.get("rationale") or ""), json.dumps(events), db.now()),
+             str(args.get("rationale") or ""), json.dumps(events), db.now(), "active", db.now()),
         )
         return {"finding_id": fid, "status": "recorded"}
+
+    if name == "update_finding":
+        try:
+            fid = int(args.get("finding_id") or 0)
+        except Exception:
+            fid = 0
+        row = db.one("SELECT * FROM findings WHERE id=? AND case_id=?", (fid, case_id))
+        if not row:
+            raise ValueError("Finding not found in this case")
+        fields = {}
+        if "title" in args and str(args.get("title") or "").strip():
+            fields["title"] = str(args.get("title")).strip()
+        if "severity" in args and args.get("severity") is not None:
+            severity = str(args.get("severity") or "info").lower()
+            if severity not in SEVERITIES:
+                raise ValueError(f"severity must be one of {SEVERITIES}")
+            fields["severity"] = severity
+        if "description" in args and args.get("description") is not None:
+            fields["description"] = str(args.get("description") or "")
+        if "rationale" in args and args.get("rationale") is not None:
+            fields["rationale"] = str(args.get("rationale") or "")
+        if "event_ids" in args:
+            events = args.get("event_ids") or []
+            try:
+                events = [int(x) for x in events]
+            except Exception:
+                events = []
+            fields["events_json"] = json.dumps(events)
+        if not fields:
+            return {"finding_id": fid, "status": row.get("status") or "active", "updated": False}
+        fields["updated_at"] = db.now()
+        assignments = ", ".join(f"{key}=?" for key in fields)
+        db.execute(
+            f"UPDATE findings SET {assignments} WHERE id=? AND case_id=?",
+            tuple(fields.values()) + (fid, case_id),
+        )
+        return {
+            "finding_id": fid, "status": row.get("status") or "active", "updated": True,
+            "fields": sorted(k for k in fields if k != "updated_at"),
+        }
+
+    if name == "retract_finding":
+        try:
+            fid = int(args.get("finding_id") or 0)
+        except Exception:
+            fid = 0
+        row = db.one("SELECT * FROM findings WHERE id=? AND case_id=?", (fid, case_id))
+        if not row:
+            raise ValueError("Finding not found in this case")
+        reason = str(args.get("reason") or "").strip()
+        if not reason:
+            raise ValueError("reason is required")
+        db.execute(
+            "UPDATE findings SET status='retracted', retracted_reason=?, updated_at=? WHERE id=? AND case_id=?",
+            (reason[:1000], db.now(), fid, case_id),
+        )
+        return {"finding_id": fid, "status": "retracted", "reason": reason[:1000]}
 
     if name in runner.all_manifests():
         raise ValueError(f"Unknown tool: {name}. Catalog tools must be run via run_tool(tool={name!r}, params={{...}}).")
@@ -484,6 +599,74 @@ def _drain_context_notes(case_id, messages, seen_id, step=None):
     return seen_id, notes
 
 
+def _run_agent_steps(case_id, dz, messages, max_steps, context_seen_id, step_offset=0):
+    """Run one tool-enabled analyst loop; returns (draft, steps_run, context_seen_id)."""
+    draft = ""
+    steps_run = 0
+    for local_step in range(max_steps):
+        steps_run = local_step + 1
+        step_no = step_offset + steps_run
+        context_seen_id, _ = _drain_context_notes(case_id, messages, context_seen_id, step=step_no)
+        remaining = max_steps - local_step
+        if remaining == 4:
+            nudge = ("You have 4 steps left. Record your remaining key findings with add_finding now, "
+                     "then on the next turn provide your final draft summary without calling any more tools.")
+            messages.append({"role": "user", "content": nudge})
+            _save_message(case_id, "user", nudge, {"nudge": True, "step": step_no})
+        final_turn = remaining <= 1
+        resp = chat(case_id, messages, [] if final_turn else TOOLS_SPEC, model=config.LLM_MODEL,
+                    max_tokens=8000 if not final_turn else 4000)
+        choices = resp.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"LLM returned no choices: {str(resp)[:300]}")
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") or ""
+        tool_calls = [] if final_turn else (msg.get("tool_calls") or [])
+        assistant_msg = {"role": "assistant", "content": content}
+        if tool_calls:
+            assistant_msg["tool_calls"] = tool_calls
+        messages.append(assistant_msg)
+        _save_message(case_id, "assistant", content, {
+            "model": config.LLM_MODEL, "tool_calls": [
+                {"id": tc.get("id"), "name": (tc.get("function") or {}).get("name"),
+                 "arguments": (tc.get("function") or {}).get("arguments")} for tc in tool_calls
+            ], "usage": resp.get("usage"), "step": step_no,
+        })
+        if not tool_calls:
+            if remaining > 1:
+                context_seen_id, new_notes = _drain_context_notes(
+                    case_id, messages, context_seen_id, step=step_no
+                )
+                if new_notes:
+                    continue
+            draft = content.strip()
+            break
+        batch_calls = []
+        for tc in tool_calls:
+            fn = (tc.get("function") or {}).get("name") or ""
+            raw_args = (tc.get("function") or {}).get("arguments") or "{}"
+            try:
+                targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(targs, dict):
+                    targs = {}
+            except Exception:
+                targs = {}
+            batch_calls.append({"tool_call_id": tc.get("id", ""), "name": fn, "args": targs})
+        batch_results = execute_tool_call_batch(
+            case_id, dz, batch_calls, execute_fn=lambda fn, args: _execute_tool(case_id, dz, fn, args)
+        )
+        for call, res in zip(batch_calls, batch_results):
+            out_text = _redact((res or {}).get("text") or json.dumps({"error": "Tool failed"}))
+            messages.append({
+                "role": "tool", "tool_call_id": call["tool_call_id"], "name": call["name"],
+                "content": out_text[:7000],
+            })
+            _save_message(case_id, "tool", out_text[:20000], {
+                "tool_call_id": call["tool_call_id"], "name": call["name"], "args": call["args"],
+            })
+    return draft, steps_run, context_seen_id
+
+
 def run_analysis(case_id, dropzone_id=None, max_steps=None):
     case = db.get_case(case_id)
     if not case:
@@ -520,69 +703,94 @@ def run_analysis(case_id, dropzone_id=None, max_steps=None):
     _save_message(case_id, "system", system)
     _save_message(case_id, "user", user_msg)
 
-    draft = ""
-    steps_used = 0
-    for step in range(max_steps):
-        steps_used = step + 1
-        context_seen_id, _ = _drain_context_notes(case_id, messages, context_seen_id, step=steps_used)
-        remaining = max_steps - step
-        if remaining == 4:
-            nudge = ("You have 4 steps left. Record your remaining key findings with add_finding now, "
-                     "then on the next turn provide your final draft summary without calling any more tools.")
-            messages.append({"role": "user", "content": nudge})
-            _save_message(case_id, "user", nudge, {"nudge": True, "step": steps_used})
-        final_turn = remaining <= 1
-        resp = chat(case_id, messages, [] if final_turn else TOOLS_SPEC, model=config.LLM_MODEL,
-                    max_tokens=8000 if not final_turn else 4000)
-        choices = resp.get("choices") or []
-        if not choices:
-            raise RuntimeError(f"LLM returned no choices: {str(resp)[:300]}")
-        msg = choices[0].get("message") or {}
-        content = msg.get("content") or ""
-        tool_calls = [] if final_turn else (msg.get("tool_calls") or [])
-        assistant_msg = {"role": "assistant", "content": content}
-        if tool_calls:
-            assistant_msg["tool_calls"] = tool_calls
-        messages.append(assistant_msg)
-        _save_message(case_id, "assistant", content, {
-            "model": config.LLM_MODEL, "tool_calls": [
-                {"id": tc.get("id"), "name": (tc.get("function") or {}).get("name"),
-                 "arguments": (tc.get("function") or {}).get("arguments")} for tc in tool_calls
-            ], "usage": resp.get("usage"), "step": steps_used,
-        })
-        if not tool_calls:
-            if steps_used < max_steps:
-                context_seen_id, new_notes = _drain_context_notes(
-                    case_id, messages, context_seen_id, step=steps_used
+    draft, steps_used, context_seen_id = _run_agent_steps(
+        case_id, dz, messages, max_steps, context_seen_id, step_offset=0
+    )
+    if not draft:
+        draft = "Analysis reached the maximum step limit before producing a final summary."
+
+    review_gaps = []
+    if getattr(config, "ANALYSIS_REVIEWER_ENABLED", False):
+        try:
+            evidence_count = analysis_review.evidence_unit_count(case_id)
+            max_passes = max(2, min(3, int(getattr(config, "ANALYSIS_REVIEWER_MAX_PASSES", 3) or 3)))
+            total_revision_budget = None
+            revision_used = 0
+            previous_review = None
+            previous_blocking_count = None
+            for pass_no in range(1, max_passes + 1):
+                review_findings = analysis_review.active_findings(case_id)
+                coverage = analysis_review.build_coverage_report(case_id, review_findings, draft)
+                review = analysis_review.review_case(
+                    case_id, review_findings, draft, coverage,
+                    round_no=pass_no, previous_review=previous_review,
                 )
-                if new_notes:
-                    continue
-            draft = content.strip()
-            break
-        batch_calls = []
-        for tc in tool_calls:
-            fn = (tc.get("function") or {}).get("name") or ""
-            raw_args = (tc.get("function") or {}).get("arguments") or "{}"
-            try:
-                targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                if not isinstance(targs, dict):
-                    targs = {}
-            except Exception:
-                targs = {}
-            batch_calls.append({"tool_call_id": tc.get("id", ""), "name": fn, "args": targs})
-        batch_results = execute_tool_call_batch(case_id, dz, batch_calls, execute_fn=lambda fn, args: _execute_tool(case_id, dz, fn, args))
-        for call, res in zip(batch_calls, batch_results):
-            out_text = _redact((res or {}).get("text") or json.dumps({"error": "Tool failed"}))
-            messages.append({
-                "role": "tool", "tool_call_id": call["tool_call_id"], "name": call["name"],
-                "content": out_text[:7000],
-            })
-            _save_message(case_id, "tool", out_text[:20000], {"tool_call_id": call["tool_call_id"], "name": call["name"], "args": call["args"]})
-    else:
-        draft = draft or "Analysis reached the maximum step limit before producing a final summary."
+                if not review or review.get("error"):
+                    err = (review or {}).get("error") or "reviewer unavailable"
+                    raw = (review or {}).get("raw") or ""
+                    log.warning("analysis reviewer pass %s failed: %s raw=%s", pass_no, err, raw[:500])
+                    _save_message(case_id, "user", f"Independent reviewer pass {pass_no} failed: {err}", {
+                        "reviewer": True, "round": pass_no, "verdict": "error",
+                        "gaps": [], "error": err, "raw": raw[:1000], "unresolved": True,
+                    })
+                    break
+                previous_review = review
+                blocking = analysis_review.blocking_gaps(review)
+                audit_text = analysis_review.format_review_audit(review, pass_no)
+                cov_entries = review.get("coverage_review") or []
+                audit_meta = {
+                    "reviewer": True, "round": pass_no, "verdict": review.get("verdict"),
+                    "gaps": review.get("gaps") or [],
+                    "coverage_total": len(cov_entries),
+                    "coverage_missing": sum(1 for c in cov_entries if c.get("status") == "missing"),
+                }
+                if not blocking:
+                    _save_message(case_id, "user", audit_text, audit_meta)
+                    review_gaps = review.get("gaps") or []
+                    break
+                if pass_no >= max_passes:
+                    audit_meta["unresolved"] = True
+                    _save_message(case_id, "user", audit_text, audit_meta)
+                    review_gaps = review.get("gaps") or []
+                    break
+                if previous_blocking_count is not None and len(blocking) >= previous_blocking_count:
+                    audit_meta["unresolved"] = True
+                    audit_meta["stop_reason"] = "critical/important gap count did not decrease"
+                    _save_message(case_id, "user", audit_text, audit_meta)
+                    review_gaps = review.get("gaps") or []
+                    break
+                previous_blocking_count = len(blocking)
+                if total_revision_budget is None:
+                    total_revision_budget = analysis_review.revision_budget(evidence_count, blocking)
+                remaining_budget = min(
+                    int(total_revision_budget) - int(revision_used),
+                    int(getattr(config, "ANALYSIS_REVIEWER_REVISION_MAX_STEPS", 50) or 50),
+                )
+                if remaining_budget <= 0:
+                    audit_meta["unresolved"] = True
+                    _save_message(case_id, "user", audit_text, audit_meta)
+                    review_gaps = review.get("gaps") or []
+                    break
+                feedback = analysis_review.format_feedback(review, pass_no, remaining_budget)
+                messages.append({"role": "user", "content": feedback})
+                feedback_meta = dict(audit_meta)
+                feedback_meta["revision_budget"] = remaining_budget
+                _save_message(case_id, "user", feedback, feedback_meta)
+                rev_draft, rev_steps, context_seen_id = _run_agent_steps(
+                    case_id, dz, messages, remaining_budget, context_seen_id, step_offset=steps_used
+                )
+                revision_used += rev_steps
+                steps_used += rev_steps
+                if rev_draft:
+                    draft = rev_draft
+        except Exception as exc:
+            log.warning("analysis reviewer failed: %s", exc, exc_info=True)
+            review_gaps = []
 
     findings = db.query(
-        "SELECT title,severity,description,rationale FROM findings WHERE case_id=? ORDER BY id", (case_id,)
+        "SELECT title,severity,description,rationale FROM findings "
+        "WHERE case_id=? AND COALESCE(status,'active')='active' ORDER BY id",
+        (case_id,),
     )
     findings_text = "\n".join(
         f"- [{f['severity']}] {f['title']}: {f['description']} (Evidence: {f['rationale']})" for f in findings
@@ -599,29 +807,55 @@ def run_analysis(case_id, dropzone_id=None, max_steps=None):
             for n in late_context_notes
         )
 
+    review_txt = ""
+    if review_gaps:
+        review_txt = (
+            "\n\nReviewer gaps still unresolved (include them in Confidence & gaps; do not invent facts or evidence):\n"
+            + analysis_review.format_unresolved_gaps(review_gaps)
+        )
     final_summary = draft
+    summary_meta = {"summary_stage": "skipped" if not draft else "ok"}
     if draft:
-        try:
-            sys2 = (
-                "You are a DFIR report writer. Turn the analyst's draft and recorded findings into a concise, factual incident summary in markdown. "
-                "Do not invent facts. Use short sections: Overview, Key events, Affected hosts/users, Indicators, Confidence & gaps. "
-                "Keep it under 350 words. Format with compact Markdown: no blank lines between bullet items, at most one blank line between sections, no extra vertical spacing."
-            )
-            usr2 = (
-                f"Case: {case['title']}\nStatement: {dz['statement']}\n\n"
-                f"Recorded findings:\n{findings_text or '(none)'}\n\nAnalyst draft:\n{draft}{late_context_txt}"
-            )
-            resp2 = chat(case_id, [{"role": "system", "content": sys2}, {"role": "user", "content": usr2}],
-                         [], model=config.LLM_SUMMARY_MODEL, max_tokens=2000)
-            choices2 = resp2.get("choices") or []
-            if choices2 and (choices2[0].get("message") or {}).get("content"):
-                final_summary = choices2[0]["message"]["content"].strip()
-        except Exception:
-            pass
+        sys2 = (
+            "You are a DFIR report writer. Turn the analyst's draft and recorded findings into a concise, factual incident summary in markdown. "
+            "Do not invent facts. Use short sections: Overview, Key events, Affected hosts/users, Indicators, Confidence & gaps. "
+            "Keep it under 350 words. Format with compact Markdown: no blank lines between bullet items, at most one blank line between sections, no extra vertical spacing. "
+            "Output only the final report, starting directly with the first Markdown heading (e.g. ## Overview); do not add an introduction or meta commentary."
+        )
+        usr2 = (
+            f"Case: {case['title']}\nStatement: {dz['statement']}\n\n"
+            f"Recorded findings:\n{findings_text or '(none)'}\n\nAnalyst draft:\n{draft}{late_context_txt}{review_txt}"
+        )
+        attempts = max(1, int(getattr(config, "LLM_SUMMARY_MAX_ATTEMPTS", 2) or 2))
+        summary_meta = {"summary_stage": "failed", "summary_attempts": 0}
+        for attempt in range(1, attempts + 1):
+            summary_meta["summary_attempts"] = attempt
+            try:
+                resp2 = chat(case_id, [{"role": "system", "content": sys2}, {"role": "user", "content": usr2}],
+                             [], model=config.LLM_SUMMARY_MODEL, max_tokens=2000)
+                choices2 = resp2.get("choices") or []
+                content = ((choices2[0].get("message") or {}).get("content") or "").strip() if choices2 else ""
+                if not content:
+                    raise RuntimeError("summary stage returned an empty response")
+                final_summary = _strip_summary_preamble(content) or draft
+                summary_meta["summary_stage"] = "ok"
+                break
+            except Exception as exc:
+                log.warning("summary stage attempt %d/%d failed: %s", attempt, attempts, exc, exc_info=True)
+                if attempt >= attempts:
+                    summary_meta["summary_stage"] = "failed"
+                    summary_meta["summary_error"] = f"{type(exc).__name__}: {exc}"[:500]
+                    final_summary = _strip_summary_preamble(draft)
 
+    if review_gaps:
+        gap_text = analysis_review.format_unresolved_gaps(review_gaps)[:3000]
+        if gap_text and "Unresolved reviewer gaps" not in final_summary:
+            final_summary = final_summary.rstrip() + "\n\n### Unresolved reviewer gaps\n" + gap_text
     final_summary = _redact(final_summary)
-    _save_message(case_id, "assistant", final_summary, {"final": True, "steps": steps_used,
-                                                        "draft": draft if draft != final_summary else None})
+    final_extra = {"final": True, "steps": steps_used,
+                   "draft": draft if draft != final_summary else None}
+    final_extra.update(summary_meta)
+    _save_message(case_id, "assistant", final_summary, final_extra)
     try:
         n = timeline.build_sessions(case_id, dz["id"])
         if n and config.SESSION_LLM_ENABLED:
@@ -634,4 +868,33 @@ def run_analysis(case_id, dropzone_id=None, max_steps=None):
         except Exception:
             pass
     db.update_case(case_id, summary=final_summary, status="analyzed")
+    _snapshot_analysis_attempt(case_id, final_summary, steps_used)
     return final_summary
+
+
+def _snapshot_analysis_attempt(case_id, summary, steps_used):
+    """Persist enough per-attempt detail for the process graph to show old analysis runs."""
+    job_id = jobctx.get_current_job_id()
+    if not job_id:
+        return
+    try:
+        from . import agent_calls
+        calls, call_steps = agent_calls.collect_agent_calls(case_id)
+        groups = agent_calls.summarize_calls(calls)
+        rows = db.query(
+            "SELECT id,severity,title FROM findings WHERE case_id=? ORDER BY id",
+            (case_id,),
+        )
+        db.execute(
+            "INSERT INTO analysis_attempts(job_id,case_id,steps,calls_json,findings_json,summary,created_at) "
+            "VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET "
+            "steps=excluded.steps, calls_json=excluded.calls_json, findings_json=excluded.findings_json, "
+            "summary=excluded.summary, created_at=excluded.created_at",
+            (
+                int(job_id), case_id, int(steps_used or call_steps or 0),
+                json.dumps(groups, default=str), json.dumps(rows, default=str),
+                _redact(summary or "")[:20000], db.now(),
+            ),
+        )
+    except Exception:
+        log.warning("failed to snapshot analysis attempt for case %s:\n%s", case_id, traceback.format_exc())
