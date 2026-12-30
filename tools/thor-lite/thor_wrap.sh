@@ -26,6 +26,16 @@ if [ -n "$target" ] && [ -f "$target" ]; then
   esac
 fi
 
+if [ -n "$target" ] && [ -f "$target" ] && [ "$is_image" = "0" ]; then
+  lower_target="$(printf '%s' "$target" | tr 'A-Z' 'a-z')"
+  case "$lower_target" in
+    *.zip|*.7z|*.rar|*.tar|*.gz|*.tgz|*.bz|*.bz2|*.tbz|*.tbz2|*.xz|*.txz|*.cab|*.wpress)
+      echo "[thor-wrap] $target is an archive, not a filesystem tree; extract it first with 7z/wpress and pass the extracted folder to THOR" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 if [ "$is_image" = "1" ] && [ "$target_idx" -ge 0 ]; then
   rm -rf /scratch/fs
   mkdir -p /scratch/fs

@@ -30,14 +30,14 @@ TOOLS_SPEC = [
         "type": "function",
         "function": {
             "name": "run_tool",
-            "description": "Run a forensic tool in an isolated container scoped to one evidence unit. Pass evidence_id and/or input_artifact_ids; the container sees only that evidence scope read-only at /dz and writes to /output. Returns run_id, status, new output artifacts and stdout tail.",
+            "description": "Run a forensic tool in an isolated container scoped to one evidence unit. For folder/tree scanners like thor-lite pass evidence_id only (no input_artifact_ids) so the whole evidence unit/extracted tree is scanned; use input_artifact_ids only for file-oriented tools. Returns run_id, status, new output artifacts and stdout tail.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "tool": {"type": "string", "description": "Tool name from the available tool catalog"},
                     "params": {"type": "object", "description": "Tool parameters as documented in the catalog", "additionalProperties": True},
-                    "input_artifact_ids": {"type": "array", "items": {"type": "integer"}, "description": "Artifact IDs to use as inputs"},
-                    "evidence_id": {"type": "integer", "description": "Evidence unit id (root upload artifact id). Required for isolated/thorough tool runs when not passing input_artifact_ids."},
+                    "input_artifact_ids": {"type": "array", "items": {"type": "integer"}, "description": "Specific artifact IDs for file-oriented tools. Do not pass individual files to thor-lite, plaso, chainsaw, hayabusa or dissect-bundle."},
+                    "evidence_id": {"type": "integer", "description": "Evidence unit id (root upload artifact id). Preferred scope for folder/tree tools; scans the whole evidence unit or latest extracted archive tree."},
                 },
                 "required": ["tool"],
             },
@@ -227,7 +227,8 @@ def _context_text(case, dz_list, dz, max_context_id=None):
                     (r["id"],),
                 )
                 out_s = "; ".join(f"artifact {o['id']} {o['name']} ({o['kind']}, {o['size']} bytes)" for o in outs[:8])
-                parts.append(f"  run {r['id']} {r['tool']} status={r['status']} exit={r['exit_code']} outputs={out_s or 'none'}")
+                scope_s = f" scope={r['scope_path']}" if r.get("scope_path") else ""
+                parts.append(f"  run {r['id']} {r['tool']} status={r['status']} exit={r['exit_code']}{scope_s} outputs={out_s or 'none'}")
         try:
             if timeline.db_path(case["id"]).exists():
                 import duckdb
@@ -265,12 +266,12 @@ Rules:
 - Record important conclusions with add_finding as soon as they are confirmed (do not save them all for the end); flag key timeline event IDs so the AI-filtered timeline view works. Use update_finding to repair unclear or weakly supported findings and retract_finding for duplicates or unsupported findings when needed.
 - All evidence and timeline data is available offline; do NOT try to browse arbitrary websites. For CVE / KEV / MITRE ATT&CK lookups use the offline `knowledge` tool. If a specific CVE needs advisory links/IOCs, use `cve-research` with only the CVE ID (and follow-up URLs it returned) — never put evidence content in its arguments.
 - Be efficient with your step budget: typical investigations should finish within ~15-20 tool rounds.
-- Evidence is organized into independent evidence units. Heavy tools (thor-lite, plaso, chainsaw, hayabusa, dissect, dissect-fs, dissect-bundle) must be scoped to one evidence unit via `evidence_id` and/or explicit input artifact IDs; never scan all evidence files as one folder. Use the evidence units list and the tree summary artifacts prepared during ingest before extracting or re-running heavy tools.
+- Evidence is organized into independent evidence units. Heavy tools (thor-lite, plaso, chainsaw, hayabusa, dissect, dissect-fs, dissect-bundle) must be scoped to one evidence unit via `evidence_id`; never merge multiple evidence units into one scan. Scanning the entire extracted tree of one archive/KAPE/webroot evidence unit is expected. Use the evidence units list and tree summary artifacts prepared during ingest before extracting or re-running heavy tools.
 - Disk and filesystem images (.e01/.ex01/.raw/.dd/.img/.vmdk/.vhd/.vhdx/.ext4/.xfs/.iso and similar) are NOT archives: never use 7z on them. Dissect reads them directly. Pass the image artifact id to `dissect` for target-query artifact functions, and use `dissect-fs` to list, walk, stat, cat or extract files from the image filesystem (e.g. operation=extract with path=c:/Windows/System32/config/SAM or c:/Users/Alice/Desktop/*; extracted files become artifacts). For extracted KAPE/host directories use `dissect-fs` the same way.
 - SQL dumps: for MySQL/MariaDB `.sql` dumps use `mysql-dump`; for PostgreSQL `.sql` or custom `PGDMP` dumps use `pg-dump`. Pass the dump artifact as input; omit `sql` to list databases/tables/columns, or pass one read-only SELECT/WITH/SHOW/DESCRIBE/EXPLAIN query. These import into ephemeral local DBs and clean up scratch. If repeated queries are likely, set `persist=true`: the tool also outputs `dump_snapshot.sqlite` (+ `dump_snapshot.json` table mapping) which you can query repeatedly via `db-reader`/`duckdb` without re-importing.
 - For large tabular evidence, prefer SQL over pandas: use `duckdb` for CSV/TSV/Parquet/JSON/XLSX with WHERE/aggregates (and `save_format=csv` when you need a filtered artifact for pandas), `db-reader` for SQLite, and `sql_query` for the case timeline. Avoid passing large CSV/JSON/DB files directly to `pandas`; use `list_evidence` to check artifact sizes first.
 - OCR (`ocr`) is an optional LLM-decided tool for image-only/scanned PDFs and standalone images (Tesseract, default `eng+deu`). It is never automatic; call it when text in an image/scanned PDF matters. It writes `/output/ocr.txt` and `/output/ocr.json` as artifacts.
-- {config.THOR_LABEL} is an optional deep scanner (YARA/Sigma/IOC; tool id `thor-lite`). It is a valid tool when its coverage would help, even though it costs cycles; it is not required or preferred by default. For a disk image, pass the image artifact id to `thor-lite`: the container extracts the filesystem into ephemeral scratch, scans it, returns only THOR outputs, and discards the scratch afterwards. For extracted directory evidence, THOR scans that evidence's scoped directory directly.
+- {config.THOR_LABEL} is a tree/filesystem scanner (YARA/Sigma/IOC; tool id `thor-lite`), not a single-file scanner. Automatic ingest normally already ran it over detected filesystem/KAPE/webroot scan roots; inspect existing THOR runs first. To run it yourself, pass the evidence unit's `evidence_id` only (no `input_artifact_ids`); never pass individual extracted files or an unextracted archive. Archives are extracted by 7z/wpress, disk images by Dissect (the wrapper extracts a disk-image filesystem to ephemeral scratch if needed). If you discover a missed webroot/filesystem root, scan that validated tree root, not a sample of files.
 - Only the listed callable functions (list_evidence, run_tool, sql_query, read_run_log, read_artifact, add_finding, update_finding, retract_finding) may be called directly. Every tool in AVAILABLE TOOLS (including knowledge, dissect, dissect-fs, cyberchef) MUST be invoked via run_tool with {{"tool": "<name>", "params": {{...}}}}.
 - When done, reply with your final draft incident summary (no tool calls): what happened, key timeline events, affected hosts/users, indicators, confidence and evidence gaps. Use compact Markdown: at most one blank line between sections, NO blank lines between bullet items, and short tight sections. Start directly with the report's first Markdown heading; do not add a preamble such as "Here is my summary".
 
@@ -300,7 +301,7 @@ def _execute_tool(case_id, dz, name, args):
         for a in arts:
             a["sha256"] = (a["sha256"] or "")[:16]
         runs = db.query(
-            "SELECT id,origin,tool,status,exit_code,error,started_at,duration_s FROM runs WHERE dropzone_id=? ORDER BY id DESC LIMIT 30",
+            "SELECT id,origin,tool,status,exit_code,error,started_at,duration_s,scope_path FROM runs WHERE dropzone_id=? ORDER BY id DESC LIMIT 30",
             (dz["id"],),
         )
         findings = db.query(

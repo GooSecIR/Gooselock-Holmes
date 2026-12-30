@@ -1,6 +1,6 @@
 {
   "name": "dissect-fs",
-  "description": "Browse, summarize or EXTRACT files from a disk/filesystem image (E01, Ex01, L01, raw/dd/img, VMDK, VHD/VHDX, QCOW2, AFF, AD1, EXT2/3/4, XFS, Btrfs, ISO, etc.) or extracted KAPE/host directory using Dissect. Use this instead of 7z on images. Pass the image artifact id as input. Operations: tree (compact LLM-oriented filesystem summary written to /output/tree.json and tree.txt), list, walk, stat, cat, extract (copy matching files/directories into /output/extracted and register them as artifacts). On multi-volume Windows images paths use the volume prefix, e.g. c:/Windows/System32/config/SAM or c:/USERS/*/*.lnk; a c:/ prefix is auto-added if omitted. Keep patterns narrow because directories can be large.",
+  "description": "Browse, summarize or EXTRACT files from a disk/filesystem image (E01, Ex01, L01, raw/dd/img, VMDK, VHD/VHDX, QCOW2, AFF, AD1, EXT2/3/4, XFS, Btrfs, ISO, etc.) or extracted KAPE/host directory using Dissect. Use this instead of 7z on images. Pass the image artifact id as input. Operations: tree (compact LLM-oriented filesystem summary written to /output/tree.json and tree.txt), list, walk, stat, cat, extract-all (full filesystem tree to /output/extracted), extract (copy matching files/directories into /output/extracted and register them as artifacts). On multi-volume Windows images paths use the volume prefix, e.g. c:/Windows/System32/config/SAM or c:/USERS/*/*.lnk; a c:/ prefix is auto-added if omitted. Keep patterns narrow because directories can be large.",
   "image": "dfir-tool-dissect:latest",
   "args": [
     "/tool/fs.sh",
@@ -12,7 +12,7 @@
     "operation": {
       "type": "string",
       "default": "list",
-      "description": "tree | list | walk | stat | cat | extract"
+      "description": "tree | list | walk | stat | cat | extract-all | extract"
     },
     "path": {
       "type": "string",

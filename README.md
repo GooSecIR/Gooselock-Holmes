@@ -230,16 +230,17 @@ heavy tools require explicit scope. Optional THOR image runs add an ephemeral `/
 ## Tools
 | Tool | Image | Purpose |
 |---|---|---|
-| 7z | dfir-tool-7z | archive extraction (auto in ingest); optional `password` parameter for encrypted archives (KAPE/collection archives often use password `infected`, which users may forget to pass) |
+| 7z | dfir-tool-7z | standard archive extraction (auto in ingest); optional `password` parameter for encrypted archives (KAPE/collection archives often use password `infected`, which users may forget to pass). Not for `.wpress` |
+| wpress | dfir-tool-wpress | All-in-One WP Migration `.wpress` extraction using bundled WPress Explorer (plain, gzip/bzip2, optional password); auto in ingest, output tree feeds automatic THOR webroot scan |
 | ripgrep / strings | dfir-tool-ripgrep / strings | content regex search / printable strings |
 | duckdb | dfir-tool-duckdb | SQL over xlsx/csv/tsv/json/parquet/sqlite evidence files as views; optional `save_format=csv|parquet` exports the full filtered result as an artifact |
 | pandas | dfir-tool-pandas | custom pandas/numpy script over csv/xlsx/json |
 | db-reader | dfir-tool-db-reader | SQLite schema/list/read-only SELECT |
 | dissect / dissect-bundle | dfir-tool-dissect | single target-query function / curated KAPE bundle of ~19 functions (host, users, applications, services, runkeys, startupinfo, shimcache, userassist, prefetch, recentdocs, powershell history, browser history/downloads, amcache, webserver logs); reads E01/raw disk images directly |
-| dissect-fs | dfir-tool-dissect | tree summary, browse/list/walk/stat/cat or extract files from disk/filesystem images (E01, ext4, XFS, raw, VHDX, VMDK, etc.) or KAPE/host directories using Dissect target-fs |
+| dissect-fs | dfir-tool-dissect | tree summary, browse/list/walk/stat/cat, `extract-all` full filesystem tree, or extract matching files from disk/filesystem images (E01, ext4, XFS, raw, VHDX, VMDK, etc.) or KAPE/host directories using Dissect target-fs |
 | chainsaw / hayabusa | dfir-tool-chainsaw / hayabusa | Sigma/DFIR EVTX hunting + timeline (auto in ingest) |
 | plaso | dfir-tool-plaso | supertimeline via log2timeline + psort; **no timeout**, auto in ingest (flag) |
-| thor-lite | dfir-tool-thor-lite | THOR / THOR Lite YARA/Sigma/IOC scan with read-only license mount; label follows installed edition/config; automatic scoped ingest for applicable non-image evidence, optional agent tool; image mode extracts to ephemeral scratch and outputs only THOR results |
+| thor-lite | dfir-tool-thor-lite | THOR / THOR Lite folder/tree scanner with read-only license mount; automatic ingest scans detected filesystem/KAPE/webroot roots (archives, `.wpress`, and disk images via Dissect extraction) and mandates a warning on 0-assessment runs; THOR is not a single-file scanner and does not extract archives itself |
 | ocr | dfir-tool-ocr | Tesseract OCR (`eng+deu` default) for one image or scanned PDF artifact; LLM-decided optional tool; sequential pages, `ocr.txt`/`ocr.json` outputs, 2 CPU/2 GiB/900s/200-page defaults |
 | mysql-dump | dfir-tool-mysql-dump | Ephemeral MariaDB/MySQL import of plain `.sql` dumps; schema/table listing or one read-only query; optional `persist=true` outputs reusable SQLite snapshot; Unix socket only, no network, scratch cleaned |
 | pg-dump | dfir-tool-pg-dump | Ephemeral PostgreSQL import of plain `.sql` or `PGDMP` custom dumps; schema/table listing or one read-only query; optional `persist=true` outputs reusable SQLite snapshot; Unix socket only, no network, scratch cleaned |
@@ -305,3 +306,6 @@ sees it automatically when the image exists.
 - THOR/THOR Lite runs as uid 1000 (not root) so some system checks warn, but file/YARA scanning works.
 - `cve-research` link-following is bounded to links discovered on NVD/KEV reference pages (one hop), not unrestricted browsing.
 - Existing OpenRelik containers on this host are untouched.
+
+
+Third-party components and licenses are listed in `THIRD_PARTY_NOTICES.md`.

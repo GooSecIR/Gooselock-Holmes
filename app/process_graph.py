@@ -289,12 +289,13 @@ def build_process_graph(case_id):
             image_nodes = []
             if root.get("kind") == "archive":
                 ex_id = _nid("EX", dzid, eid)
-                ex_run = _unit_run(dz_runs, eid, "7z")
+                ex_run = _unit_tool_run(dz_runs, eid, ("wpress", "7z"))
+                ex_tool = ex_run.get("tool") if ex_run else ("wpress" if str(root.get("name") or "").lower().endswith(".wpress") else "7z")
                 if ex_run:
-                    ex_label = f"Archive extraction (7z)<br/>{_esc(_run_brief(ex_run))}"
+                    ex_label = f"Archive extraction ({ex_tool})<br/>{_esc(_run_brief(ex_run))}"
                     ex_cls = _status_class(ex_run)
                 else:
-                    ex_label = "Archive extraction (7z)<br/>planned"
+                    ex_label = f"Archive extraction ({ex_tool})<br/>planned"
                     ex_cls = "planned"
                 add_node("INGEST", ex_id, ex_label, ex_cls)
                 add_edge(unit_id, ex_id, dotted=(ex_cls == "planned"))
@@ -351,7 +352,7 @@ def build_process_graph(case_id):
                     rid = int(src.split(":", 1)[1])
                 except Exception:
                     rid = -1
-                if run_tools.get(rid) == "7z":
+                if run_tools.get(rid) in ("7z", "wpress"):
                     content_arts.append(a)
         kinds = {a["kind"] for a in content_arts if a["kind"] not in ("archive", "unknown")}
         all_evtx = any(a.get("kind") in ("evtx", "evtx_legacy") for a in unit_arts)
@@ -388,12 +389,12 @@ def build_process_graph(case_id):
                 nid = _nid("T", dzid, eid, "plaso")
                 _attach_timeline(nid, anchor, run, "Plaso supertimeline (scoped)<br/>log2timeline + psort", "")
 
-            thor_expected = (kinds & THOR_AUTO_KINDS) and config.THOR_INGEST
+            thor_expected = ((kinds & THOR_AUTO_KINDS) or root.get("kind") == "archive") and config.THOR_INGEST
             if thor_expected or _unit_run(dz_runs, eid, "thor-lite"):
                 run = _unit_run(dz_runs, eid, "thor-lite")
                 if root.get("kind") != "disk_image":
                     nid = _nid("T", dzid, eid, "thor_lite")
-                    _attach_timeline(nid, anchor, run, f"{_esc(config.THOR_LABEL)} (automatic, scoped)<br/>YARA / Sigma / IOC detections", "")
+                    _attach_timeline(nid, anchor, run, f"{_esc(config.THOR_LABEL)} over detected scan roots<br/>YARA / Sigma / IOC detections", "")
 
             if kinds & {"table", "spreadsheet", "json", "text"}:
                 nid = _nid("CN", dzid, eid)
@@ -450,12 +451,19 @@ def build_process_graph(case_id):
                 nid = _nid("T", dzid, eid, img["id"], "plaso")
                 _attach_timeline(nid, img_node, run, "Plaso supertimeline (direct on image)<br/>partitions/filesystems", "")
 
-            # THOR is intentionally not automatic for disk images.
-            if not _unit_run(dz_runs, eid, "thor-lite"):
+            if config.THOR_INGEST or _unit_run(dz_runs, eid, "thor-lite"):
+                run = _unit_run(dz_runs, eid, "thor-lite")
+                nid = _nid("T", dzid, eid, img["id"], "thor_lite")
+                _attach_timeline(
+                    nid, img_node, run,
+                    f"{_esc(config.THOR_LABEL)} over extracted filesystem<br/>Dissect image extraction → whole-tree scan",
+                    "",
+                )
+            else:
                 nid = _nid("OPT", dzid, eid, img["id"], "thor")
                 add_node(
                     "INGEST", nid,
-                    f"Optional: {_esc(config.THOR_LABEL)} via LLM/agent only<br/>ephemeral scratch extraction → scan → discard scratch<br/>not automatic; not persisted",
+                    f"Optional: {_esc(config.THOR_LABEL)} via LLM/agent only<br/>Dissect filesystem extraction → scan tree",
                     "planned",
                 )
                 add_edge(img_node, nid, dotted=True)

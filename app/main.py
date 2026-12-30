@@ -259,7 +259,7 @@ def api_cases(request: Request):
 
 
 def _evidence_scope(case_id, scope):
-    run7 = [r["id"] for r in db.query("SELECT id FROM runs WHERE case_id=? AND tool='7z'", (case_id,))]
+    run7 = [r["id"] for r in db.query("SELECT id FROM runs WHERE case_id=? AND tool IN ('7z','wpress')", (case_id,))]
     clauses = ["case_id = ?"]
     params = [case_id]
     ext_vals = [f"run:{rid}" for rid in run7]
@@ -685,7 +685,7 @@ def _planned_ingest_steps(case_id, dz_id):
         evidence_kinds = ingest_mod.EVIDENCE_KINDS
         thor_kinds = ingest_mod.THOR_AUTO_KINDS
     except Exception:
-        archive_suffixes = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".cab")
+        archive_suffixes = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".cab", ".wpress")
         windows_kinds = {"evtx", "evtx_legacy", "registry", "mft", "prefetch", "lnk", "ese", "ntds"}
         evidence_kinds = windows_kinds
         thor_kinds = evidence_kinds | {"executable", "web_script", "webshell_candidate", "script"}
@@ -708,6 +708,10 @@ def _planned_ingest_steps(case_id, dz_id):
 
         def has_tool(tool, statuses=("done", "running", "error")):
             return any(r.get("status") in statuses for r in by_tool.get(tool, []))
+
+        def has_extractor():
+            return any(has_tool(t) for t in ("7z", "wpress"))
+
 
         def has_dissect_op(op, path_substr=None):
             for r in by_tool.get("dissect-fs", []):
@@ -732,14 +736,15 @@ def _planned_ingest_steps(case_id, dz_id):
                 except Exception:
                     rid = -1
                 run = db.one("SELECT tool FROM runs WHERE id=?", (rid,))
-                if run and run["tool"] == "7z":
+                if run and run["tool"] in ("7z", "wpress"):
                     content_arts.append(a)
         kinds = {a["kind"] for a in content_arts if a["kind"] not in ("archive", "unknown")}
         images = [a for a in arts if a.get("kind") == "disk_image"]
         note = f"evidence #{eid} · {ename}"
 
-        if root.get("kind") == "archive" and not has_tool("7z"):
-            steps.append({"tool": "7z", "label": f"Extract archive — {ename}", "note": note})
+        extractor_tool = "wpress" if str(ename).lower().endswith(".wpress") else "7z"
+        if root.get("kind") == "archive" and not has_extractor():
+            steps.append({"tool": extractor_tool, "label": f"Extract archive ({extractor_tool}) — {ename}", "note": note})
 
         if images:
             if config.DISSECT_INGEST and not has_dissect_op("tree"):
@@ -754,9 +759,10 @@ def _planned_ingest_steps(case_id, dz_id):
                 steps.append({"tool": "hayabusa", "label": "Hayabusa EVTX timeline (scoped)", "note": note})
             if config.PLASO_INGEST and not has_tool("plaso"):
                 steps.append({"tool": "plaso", "label": "Plaso supertimeline (direct on image)", "note": note})
-            # THOR is intentionally optional for disk images.
-        elif root.get("kind") != "archive" or has_tool("7z"):
-            if config.DISSECT_INGEST and not has_dissect_op("tree") and (root.get("kind") == "archive" or has_tool("7z")):
+            if config.THOR_INGEST and not has_tool("thor-lite"):
+                steps.append({"tool": "thor-lite", "label": f"{config.THOR_LABEL} over extracted image filesystem", "note": note})
+        elif root.get("kind") != "archive" or has_extractor():
+            if config.DISSECT_INGEST and not has_dissect_op("tree") and (root.get("kind") == "archive" or has_extractor()):
                 steps.append({"tool": "dissect-fs", "label": "Dissect tree summary (directory)", "note": note})
             if (kinds & {"evtx", "evtx_legacy"}) and not has_tool("chainsaw"):
                 steps.append({"tool": "chainsaw", "label": "Chainsaw EVTX hunt (scoped)", "note": note})
@@ -766,8 +772,8 @@ def _planned_ingest_steps(case_id, dz_id):
                 steps.append({"tool": "dissect-bundle", "label": "Dissect bundle (scoped)", "note": note})
             if config.PLASO_INGEST and (kinds & evidence_kinds) and not has_tool("plaso"):
                 steps.append({"tool": "plaso", "label": "Plaso supertimeline (scoped)", "note": note})
-            if config.THOR_INGEST and (kinds & thor_kinds) and not has_tool("thor-lite"):
-                steps.append({"tool": "thor-lite", "label": f"{config.THOR_LABEL} (automatic, scoped)", "note": note})
+            if config.THOR_INGEST and kinds and not has_tool("thor-lite"):
+                steps.append({"tool": "thor-lite", "label": f"{config.THOR_LABEL} over detected scan roots", "note": note})
     return steps
 
 def _build_tool_queue(running, queued):

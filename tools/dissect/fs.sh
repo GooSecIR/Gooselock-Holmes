@@ -87,6 +87,11 @@ case "$OP" in
     P="$(normalize_path "$PATH_ARG")"
     run_target_fs cat "$P"
     ;;
+  extract-all|extract_all)
+    echo "Extracting entire filesystem from $TARGET -> /output/extracted"
+    python3 /tool/extract_all.py "$INPUT" /output/extracted
+    exit $?
+    ;;
   extract|cp)
     require_path
     P="$(normalize_path "$PATH_ARG")"
@@ -99,7 +104,7 @@ case "$OP" in
     exit $rc
     ;;
   *)
-    echo "ERROR: unknown operation '$OP' (use list, walk, stat, cat, extract)" >&2
+    echo "ERROR: unknown operation '$OP' (use tree, list, walk, stat, cat, extract-all, extract)" >&2
     exit 2
     ;;
 esac

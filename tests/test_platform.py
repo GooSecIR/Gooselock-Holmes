@@ -1,12 +1,17 @@
+import hashlib
 import json
 import logging
 import os
+import shutil
+import struct
+import subprocess
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
 
-from app import agent, classify, config, db, ingest, runner, timeline
+from app import agent, classify, config, db, ingest, runner, scan_roots, timeline
 
 
 def test_case_numbering_and_dropzone(tmp_path):
@@ -1117,7 +1122,7 @@ def test_evidence_units_scope_and_process_graph(tmp_path):
     from app import process_graph
     graph = process_graph.build_process_graph(cid)
     assert "Evidence unit #" in graph
-    assert "Optional: THOR Lite via LLM/agent only" in graph
+    assert "Optional: THOR Lite" in graph
     assert 'subgraph INGEST["1. Ingest by evidence"]' in graph
     assert "subgraph P1" not in graph and "subgraph P2" not in graph
     lines = graph.splitlines()
@@ -1196,9 +1201,10 @@ def test_per_evidence_ingest_routing(monkeypatch, tmp_path):
 
     assert a_csv["evidence_id"] not in by_ev
     img_calls = by_ev[a_img["evidence_id"]]
-    assert [c["tool"] for c in img_calls] == ["dissect-fs", "plaso"]
+    assert [c["tool"] for c in img_calls] == ["dissect-fs", "plaso", "dissect-fs", "thor-lite"]
     assert all(c["inputs"] == [a_img["id"]] for c in img_calls)
-    assert all(c["tool"] != "thor-lite" for c in img_calls)
+    assert img_calls[2]["params"].get("operation") == "extract-all"
+    assert img_calls[3]["tool"] == "thor-lite" and img_calls[3]["inputs"] == [a_img["id"]]
 
     arc_calls = by_ev[a_arc["evidence_id"]]
     tools = [c["tool"] for c in arc_calls]
@@ -1248,7 +1254,8 @@ def test_e01_auto_evtx_and_optional_thor(monkeypatch):
     assert any(t == "chainsaw" for t, _ in tools_ops)
     assert any(t == "hayabusa" for t, _ in tools_ops)
     assert any(t == "plaso" for t, _ in tools_ops)
-    assert all(t != "thor-lite" for t, _ in tools_ops)
+    assert any(t == "thor-lite" for t, _ in tools_ops)
+    assert ("dissect-fs", "extract-all") in tools_ops
     assert all(c["evidence_id"] == a_img["evidence_id"] for c in calls)
     evtx_tools = [c for c in calls if c["tool"] in ("chainsaw", "hayabusa")]
     assert all(c["scope_path"] == extract_dir.resolve() for c in evtx_tools)
@@ -1635,8 +1642,8 @@ def test_thor_label_parameterized_ui_and_prompt(monkeypatch):
     monkeypatch.setattr(config, "THOR_LABEL", "THOR")
     monkeypatch.setitem(main.templates.env.globals, "thor_label", "THOR")
     assert runner._action_summary("thor-lite", {"name": "thor-lite"}, {}, []) == \
-        "Scan evidence with THOR (YARA/IOC/signature scanner)"
-    assert "- THOR is an optional deep scanner" in agent._system_prompt("ctx")
+        "Scan evidence tree with THOR (YARA/IOC/signature scanner)"
+    assert "- THOR is a tree/filesystem scanner" in agent._system_prompt("ctx")
     page = TestClient(main.app).get("/tools")
     assert page.status_code == 200
     assert "<strong class=\"mono\">THOR</strong>" in page.text
@@ -2541,3 +2548,221 @@ def test_evidence_table_filter_handles_tabulator6_remote_params():
     dockerfile = (root / "tools/thor-lite/Dockerfile").read_text()
     final_stage = dockerfile.split("FROM python:3.12-slim-trixie", 1)[1]
     assert "ca-certificates" in final_stage
+
+def _write_wpress_fixture(path, entries, compression=None, password=None):
+    """Create a minimal WPress archive fixture (plain or gzip-compressed)."""
+    chunks = []
+    for name, data in entries:
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        stored = data
+        if compression and name not in ("package.json", "multisite.json"):
+            payload = zlib.compress(data, 9) if compression == "gzip" else data
+            if compression == "gzip":
+                stored = struct.pack(">I", len(payload)) + payload
+        normalized = name.replace("\\", "/")
+        basename = normalized.rsplit("/", 1)[-1]
+        prefix = normalized.rsplit("/", 1)[0] if "/" in normalized else "."
+        header = bytearray(4377)
+        header[0:len(basename.encode())] = basename.encode()
+        header[255:255 + len(str(len(stored)))] = str(len(stored)).encode()
+        header[269:279] = b"1700000000"
+        header[281:281 + len(prefix.encode())] = prefix.encode()
+        header[4369:4377] = f"{zlib.crc32(data) & 0xffffffff:08x}".encode()
+        chunks.append(bytes(header) + stored)
+    chunks.append(bytes(4377))
+    Path(path).write_bytes(b"".join(chunks))
+
+
+def test_wpress_tool_manifest_notices_and_routing(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    manifest = runner.load_manifest("wpress")
+    assert manifest["image"] == "dfir-tool-wpress:latest"
+    assert "password" in manifest["params"]
+    assert any("{input}" in str(x) for x in manifest["args"])
+    cat = {t["name"]: t for t in runner.tool_catalog()}
+    assert "wpress" in cat
+    notices = (root / "THIRD_PARTY_NOTICES.md").read_text()
+    assert "WPress Explorer" in notices and "GPL-3.0-or-later" in notices
+    assert (root / "licenses" / "WPress-Explorer-GPL-3.0.txt").exists()
+    assert "34c7dfbc2a486f0d4de7e62722b11a0cfaf28ec0" in (root / "tools/wpress/LICENSE").read_text()
+    dockerfile = (root / "tools/wpress/Dockerfile").read_text()
+    assert "/licenses/wpress" in dockerfile and "bzip2" in dockerfile
+    wrap = (root / "tools/wpress/wpress_wrap.sh").read_text()
+    assert "WPRESS_PASSWORD" in wrap and "wpress-explorer.js" in wrap
+
+    wpress_file = tmp_path / "backup.wpress"
+    _write_wpress_fixture(wpress_file, [("package.json", "{}")])
+    zip_named = tmp_path / "renamed.wpress"
+    with zipfile.ZipFile(zip_named, "w") as zf:
+        zf.writestr("a.txt", "x")
+    assert scan_roots.archive_tool_for_path(wpress_file) == "wpress"
+    assert scan_roots.archive_tool_for_path(zip_named) == "7z"
+    assert classify.classify(str(wpress_file), "backup.wpress") == "archive"
+
+
+def test_wpress_extractor_cli_extracts_full_tree(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    root = Path(__file__).resolve().parents[1]
+    archive = tmp_path / "backup.wpress"
+    _write_wpress_fixture(archive, [
+        ("package.json", '{"SiteURL":"https://example.test"}'),
+        ("wp-content/plugins/demo/demo.php", "<?php echo 'ok'; ?>"),
+        ("database.sql", "CREATE TABLE wp_posts (ID int);"),
+    ])
+    out = tmp_path / "out"
+    res = subprocess.run(
+        [node, str(root / "tools/wpress/vendor/wpress-explorer/bin/wpress-explorer.js"),
+         "extract", str(archive), str(out)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (out / "wp-content/plugins/demo/demo.php").read_text() == "<?php echo 'ok'; ?>"
+    assert (out / "database.sql").is_file()
+
+    compressed = tmp_path / "compressed.wpress"
+    _write_wpress_fixture(compressed, [
+        ("package.json", '{"Compression":{"Enabled":true,"Type":"gzip"}}'),
+        ("wp-content/theme/style.css", "body { color: #111; }\n"),
+    ], compression="gzip")
+    out2 = tmp_path / "out2"
+    res2 = subprocess.run(
+        [node, str(root / "tools/wpress/vendor/wpress-explorer/bin/wpress-explorer.js"),
+         "extract", str(compressed), str(out2)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert (out2 / "wp-content/theme/style.css").read_text() == "body { color: #111; }\n"
+
+
+def test_scan_root_detection_and_llm_fallback(tmp_path, monkeypatch):
+    win = tmp_path / "windows_backup"
+    (win / "Windows" / "System32").mkdir(parents=True)
+    assert scan_roots.detect_scan_roots(win)[0]["kind"] == "windows_fs"
+
+    kape = tmp_path / "kape"
+    (kape / "C" / "Windows").mkdir(parents=True)
+    (kape / "C" / "Users").mkdir(parents=True)
+    assert scan_roots.detect_scan_roots(kape)[0]["kind"] == "kape"
+
+    site = tmp_path / "backup"
+    (site / "site" / "wp-content" / "plugins").mkdir(parents=True)
+    (site / "site" / "wp-config.php").write_text("<?php")
+    roots = scan_roots.detect_scan_roots(site)
+    assert [(r["path"], r["kind"]) for r in roots] == [("site", "webroot_wordpress")]
+
+    joomla = tmp_path / "joomla"
+    (joomla / "administrator").mkdir(parents=True)
+    (joomla / "components").mkdir(parents=True)
+    (joomla / "plugins").mkdir(parents=True)
+    (joomla / "configuration.php").write_text("<?php")
+    assert scan_roots.detect_scan_roots(joomla)[0]["kind"] == "webroot_joomla"
+
+    generic = tmp_path / "generic"
+    (generic / "docs").mkdir(parents=True)
+    (generic / "docs" / "readme.txt").write_text("nothing")
+    assert scan_roots.detect_scan_roots(generic) == []
+
+    monkeypatch.setattr(config, "SCAN_ROOT_LLM_ENABLED", True)
+    from app import llm
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: {"choices": [{"message": {
+        "content": '{"roots":[{"path":"docs","kind":"other","reason":"test"}]}'}}]})
+    monkeypatch.setattr(llm, "text_of", lambda r: r["choices"][0]["message"]["content"])
+    roots = scan_roots.classify_roots_with_llm("000001", generic)
+    assert roots and roots[0]["path"] == "docs"
+
+
+def test_auto_thor_scan_uses_detected_scan_root(monkeypatch, tmp_path):
+    cid, dz_id = db.create_case("Auto thor", "root")
+    dz = db.get_dropzone(dz_id)
+    dz_dir = db.dropzone_dir(cid, dz["name"])
+    scope = dz_dir / "output" / "run_1" / "extracted"
+    (scope / "site" / "wp-content").mkdir(parents=True)
+    (scope / "site" / "wp-config.php").write_text("<?php")
+    calls = []
+    monkeypatch.setattr(config, "THOR_INGEST", True)
+    monkeypatch.setattr(ingest, "_safe_run", lambda tool, params=None, inputs=None, **kw: calls.append((tool, params, inputs, kw)) or {"run_id": 1})
+    roots = ingest._auto_thor_scan(cid, dz_id, dz_dir, 1, scope)
+    assert roots and len(calls) == 1
+    assert calls[0][0] == "thor-lite"
+    assert Path(calls[0][3]["scope_path"]) == (scope / "site").resolve()
+
+
+def test_thor_scope_normalizes_files_and_rejects_unextracted_archive(monkeypatch, tmp_path):
+    cid, dz_id = db.create_case("THOR scope", "scope")
+    dz = db.get_dropzone(dz_id)
+    dz_dir = db.dropzone_dir(cid, dz["name"])
+    ev = dz_dir / "evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    archive = ev / "backup.7z"
+    archive.write_bytes(b"archive")
+    a_root = runner.register_artifact(cid, dz_id, dz_dir, archive)
+    monkeypatch.setattr(runner, "image_available", lambda image: True)
+    with pytest.raises(runner.RunnerError, match="has not been extracted"):
+        runner._prepare_tool_call("thor-lite", {}, [], cid, dz_id, a_root["id"], None)
+
+    rid = db.execute(
+        "INSERT INTO runs(case_id,dropzone_id,evidence_id,origin,job_id,tool,params_json,inputs_json,status,started_at,ended_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (cid, dz_id, a_root["evidence_id"], "ingest", None, "7z", "{}", json.dumps([a_root["id"]]), "done", db.now(), db.now()),
+    )
+    extracted = dz_dir / "output" / f"run_{rid}" / "extracted"
+    (extracted / "wp-content").mkdir(parents=True)
+    child_path = extracted / "wp-content" / "x.php"
+    child_path.write_text("<?php")
+    a_child = runner.register_artifact(
+        cid, dz_id, dz_dir, child_path, source=f"run:{rid}", parent_id=a_root["id"],
+        rel_path=str(child_path.relative_to(dz_dir)),
+    )
+    prepared = runner._prepare_tool_call("thor-lite", {}, [a_child["id"]], cid, dz_id, None, None)
+    assert prepared["evidence_id"] == a_root["evidence_id"]
+    assert prepared["input_artifact_ids"] == []
+    assert prepared["scope_host"] == extracted.resolve()
+    assert "/dz" in prepared["args"]
+
+    other = ev / "other.txt"
+    other.write_text("x")
+    a_other = runner.register_artifact(cid, dz_id, dz_dir, other)
+    with pytest.raises(runner.RunnerError, match="one evidence unit"):
+        runner._prepare_tool_call("thor-lite", {}, [a_child["id"], a_other["id"]], cid, dz_id, None, None)
+
+
+def test_runner_warns_when_multi_input_collapses_to_first(monkeypatch, tmp_path):
+    cid, dz_id = db.create_case("Multi input warning", "x")
+    dz = db.get_dropzone(dz_id)
+    dz_dir = db.dropzone_dir(cid, dz["name"])
+    ev = dz_dir / "evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    a1p = ev / "a.zip"
+    a1p.write_bytes(b"PK\x03\x04")
+    a1 = runner.register_artifact(cid, dz_id, dz_dir, a1p)
+    a2p = dz_dir / "output" / "run_1" / "extracted" / "b.zip"
+    a2p.parent.mkdir(parents=True, exist_ok=True)
+    a2p.write_bytes(b"PK\x03\x04")
+    a2 = runner.register_artifact(
+        cid, dz_id, dz_dir, a2p, parent_id=a1["id"], source="run:1",
+        rel_path=str(a2p.relative_to(dz_dir)),
+    )
+    assert a1["evidence_id"] == a2["evidence_id"]
+    monkeypatch.setattr(runner, "image_available", lambda image: True)
+    prepared = runner._prepare_tool_call("7z", {}, [a1["id"], a2["id"]], cid, dz_id, None, None)
+    assert prepared["input_warning"] and "only the first of 2 input paths" in prepared["input_warning"]
+
+
+def test_thor_assessment_guard_and_concurrency_defaults(tmp_path):
+    from app import runner as r
+    dz_dir = tmp_path
+    (dz_dir / "output" / "run_1").mkdir(parents=True)
+    thor = dz_dir / "output" / "run_1" / "thor.json"
+    thor.write_text(json.dumps([{"type": "THOR message", "message": "x"}]))
+    outputs = [{"name": "thor.json", "path": "output/run_1/thor.json"}]
+    note = r._thor_assessment_note(dz_dir, outputs)
+    assert note and "0 'THOR assessment' records" in note
+    thor.write_text(json.dumps([{"type": "THOR assessment", "message": "hit"}]))
+    assert r._thor_assessment_note(dz_dir, outputs) is None
+    assert r._thor_assessment_note(dz_dir, []) and "no JSON output" in r._thor_assessment_note(dz_dir, [])
+    assert config.MAX_LLM_CONCURRENCY == 3
+    assert config.LLM_CONCURRENCY_WAIT == 1800
+

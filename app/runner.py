@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -12,6 +13,8 @@ import requests
 from docker.errors import DockerException, ImageNotFound
 
 from . import jobctx, classify, config, db
+
+log = logging.getLogger("dfir.runner")
 
 
 class RunnerError(Exception):
@@ -193,7 +196,7 @@ def _is_under(path, root):
 
 def _latest_extracted_scope(dz_dir, evidence_id):
     rows = db.query(
-        "SELECT id, tool FROM runs WHERE evidence_id=? AND tool IN ('7z','dissect-fs') AND status='done' ORDER BY id DESC",
+        "SELECT id, tool FROM runs WHERE evidence_id=? AND tool IN ('7z','wpress','dissect-fs') AND status='done' ORDER BY id DESC",
         (evidence_id,),
     )
     for row in rows:
@@ -234,8 +237,16 @@ def _resolve_scope(dz_dir, manifest, tool, case_id, dropzone_id, inputs, evidenc
             parents = [str((dz_dir / a["path"]).resolve().parent) for a in inputs]
             scope_host = Path(os.path.commonpath(parents)).resolve()
     elif evidence_id is not None and root_art is not None:
-        if root_art.get("kind") == "archive":
-            scope_host = _latest_extracted_scope(dz_dir, evidence_id) or (dz_dir / root_art["path"]).resolve()
+        if root_art.get("kind") == "archive" and tool in ("7z", "wpress"):
+            scope_host = (dz_dir / root_art["path"]).resolve()
+        elif root_art.get("kind") == "archive":
+            extracted = _latest_extracted_scope(dz_dir, evidence_id)
+            if tool == "thor-lite" and not extracted:
+                raise RunnerError(
+                    f"Evidence unit #{evidence_id} is an archive and has not been extracted; "
+                    "extract it with the archive extractor first, then scan the extracted folder with THOR"
+                )
+            scope_host = extracted or (dz_dir / root_art["path"]).resolve()
         else:
             scope_host = (dz_dir / root_art["path"]).resolve()
     else:
@@ -312,6 +323,20 @@ def _prepare_tool_call(tool, params, input_artifact_ids, case_id, dropzone_id, e
     dz = db.get_dropzone(dropzone_id)
     if not dz or dz["case_id"] != case_id:
         raise RunnerError("Dropzone not found for case")
+    if tool == "thor-lite" and inputs and scope_path is None:
+        # THOR is a folder/tree scanner. Never scan a handful of extracted files;
+        # collapse file inputs to their evidence unit unless the input itself is a
+        # disk image (the wrapper handles filesystem extraction for images).
+        if not (len(inputs) == 1 and inputs[0].get("kind") == "disk_image"):
+            eids = {a.get("evidence_id") or a["id"] for a in inputs}
+            if len(eids) > 1:
+                raise RunnerError("THOR scans one evidence unit at a time; pass a single evidence_id")
+            inferred = int(next(iter(eids)))
+            if evidence_id is not None and int(evidence_id) != inferred:
+                raise RunnerError("Input artifacts do not belong to the selected evidence unit")
+            evidence_id = inferred
+            input_artifact_ids = []
+            inputs = []
     dz_dir = db.dropzone_dir(case_id, dz["name"])
     dz_dir.mkdir(parents=True, exist_ok=True)
     mount_evidence = manifest.get("mount_evidence", True)
@@ -372,9 +397,16 @@ def _prepare_tool_call(tool, params, input_artifact_ids, case_id, dropzone_id, e
                 args.append(str(item).format(**fmt))
     except KeyError as exc:
         raise RunnerError(f"Missing parameter referenced in manifest args: {exc}")
+    input_warning = None
+    if len(container_inputs) > 1 and any(str(item) == "{input}" for item in (manifest.get("args") or [])):
+        input_warning = (
+            f"WARNING: only the first of {len(container_inputs)} input paths was used by {tool}; "
+            "pass a single folder/evidence scope or use a manifest with {inputs}."
+        )
 
     return {
         "manifest": manifest, "image": image, "inputs": inputs,
+        "input_warning": input_warning,
         "input_artifact_ids": input_artifact_ids,
         "case_id": case_id, "dropzone_id": dropzone_id, "dz": dz,
         "dz_dir": dz_dir, "mount_evidence": mount_evidence,
@@ -674,10 +706,19 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
                 case_id, tool, action_summary, status, exit_code, error, duration, outputs,
                 log_text or "", deterministic_result,
             )
+        warnings = []
+        if prepared.get("input_warning"):
+            warnings.append(prepared["input_warning"])
+        if tool == "thor-lite" and status == "done":
+            thor_note = _thor_assessment_note(dz_dir, outputs)
+            if thor_note:
+                warnings.append(thor_note)
+        if warnings:
+            result_summary = (result_summary + " " + " ".join(warnings)).strip()
         result = {
             "run_id": run_id, "tool": tool, "status": status, "exit_code": exit_code,
             "error": error, "duration_s": duration, "action_summary": action_summary,
-            "result_summary": result_summary, "evidence_id": evidence_id,
+            "result_summary": result_summary, "warnings": warnings, "evidence_id": evidence_id,
             "outputs": [
                 {"artifact_id": a["id"], "kind": a["kind"], "path": a["path"], "name": a["name"], "size": a["size"]}
                 for a in outputs
@@ -841,6 +882,8 @@ def _action_summary(tool, manifest, params, inputs):
     p = params or {}
     if tool == "7z":
         return f"Extract archive {target}"
+    if tool == "wpress":
+        return f"Extract WPress backup {target}"
     if tool == "ripgrep":
         return f"Search {target} for /{_short(p.get('pattern', ''), 80)}/"
     if tool == "strings":
@@ -882,7 +925,7 @@ def _action_summary(tool, manifest, params, inputs):
     if tool == "appcompatcacheparser":
         return f"Parse ShimCache {target} with AppCompatCacheParser"
     if tool == "thor-lite":
-        return f"Scan evidence with {getattr(config, 'THOR_LABEL', 'THOR')} (YARA/IOC/signature scanner)"
+        return f"Scan evidence tree with {getattr(config, 'THOR_LABEL', 'THOR')} (YARA/IOC/signature scanner)"
     if tool == "knowledge":
         return f"Look up offline knowledge ({p.get('dataset', 'search')}: {_short(p.get('query', ''), 80)})"
     if tool == "cve-research":
@@ -895,6 +938,36 @@ def _action_summary(tool, manifest, params, inputs):
     desc = manifest.get("description", "")
     extra = ", ".join(f"{k}={_short(v, 40)}" for k, v in p.items() if k in (manifest.get("params") or {}))
     return f"{tool} on {target}" + (f" [{extra}]" if extra else "") or _short(desc, 100)
+
+
+def _thor_assessment_note(dz_dir, outputs):
+    """Return a mandatory warning when a completed THOR run has zero assessments."""
+    try:
+        from .ingest import _iter_json_records
+
+        count = 0
+        found_output = False
+        for art in outputs or []:
+            name = str(art.get("name") or "").lower()
+            if not (name.endswith(".json") or name.endswith(".jsonl")):
+                continue
+            path = Path(dz_dir) / str(art.get("path") or "")
+            if not path.exists():
+                continue
+            found_output = True
+            for rec in _iter_json_records(path):
+                if isinstance(rec, dict) and str(rec.get("type") or "") == "THOR assessment":
+                    count += 1
+        if count > 0:
+            return None
+        if not found_output:
+            return ("WARNING: THOR completed with no JSON output; no scan result can be trusted "
+                    "(verify scope/path and run log).")
+        return (f"WARNING: THOR produced 0 'THOR assessment' records; verify the scan target and log "
+                "(empty result is not proof of clean).")
+    except Exception as exc:
+        log.warning("THOR assessment guard failed: %s", exc)
+        return "WARNING: could not verify THOR assessment output; inspect the run log."
 
 
 def _deterministic_result(status, exit_code, error, duration, outputs):

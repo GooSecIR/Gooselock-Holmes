@@ -1,6 +1,6 @@
 {
   "name": "thor-lite",
-  "description": "Scan evidence files with THOR (Lite or full edition, selected by the installed binary/config) using the personal license mounted read-only. Scans the selected evidence scope (/dz); for disk/filesystem images it temporarily extracts the filesystem via Dissect into ephemeral scratch, scans it, writes only THOR JSONL detections (/output/thor.json) and HTML report (/output/thor.html), and discards scratch. Not run automatically on disk images; optional for agent/manual use.",
+  "description": "Scan an entire evidence-unit tree/folder with THOR (Lite or full edition, selected by the installed binary/config) using the personal license mounted read-only. THOR is a tree scanner, not a single-file scanner: pass an evidence_id/scan-root folder, never individual extracted files. Archives (.zip/.tar/.7z/.wpress) must be extracted first by the platform archive extractors; .wpress uses the wpress tool. For disk/filesystem images the wrapper temporarily extracts the filesystem via Dissect into ephemeral scratch, scans it, writes THOR JSONL detections (/output/thor.json) and HTML report (/output/thor.html), and discards scratch. Automatic ingest runs THOR over detected filesystem/KAPE/webroot scan roots; empty/zero-assessment scans are not proof of clean.",
   "image": "dfir-tool-thor-lite:latest",
   "args": [
     "--path",

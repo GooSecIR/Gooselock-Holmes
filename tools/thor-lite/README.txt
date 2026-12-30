@@ -17,8 +17,15 @@ Runtime:
   image/tool ID (`dfir-tool-thor-lite:latest`, tool `thor-lite`) and simply install the full binary.
 - UI/agent label is controlled by the app env: `DFIR_THOR_FULL=1` or `DFIR_THOR_EDITION=full` -> `THOR`,
   otherwise `THOR Lite`; `DFIR_THOR_LABEL` overrides the label directly.
-- Manifest invokes `-p {input} --utc --json /output/thor.json --html /output/thor.html`.
+- Manifest invokes `--path {input} --timestamp-utc --json /output/thor.json --html /output/thor.html`.
+- THOR is a folder/tree scanner, not a single-file scanner. Manifest/runner scopes it to an evidence unit or
+  detected scan root; never pass individual extracted files. The wrapper rejects archive arguments and tells
+  callers to extract first with 7z/wpress.
+- Disk/filesystem images are supported via Dissect extraction to ephemeral `/scratch/fs` inside the wrapper;
+  normal ingest uses Dissect `extract-all` first and points THOR at the persistent extracted tree.
 - THOR detections from `thor.json` (THOR assessment records / warning/alert messages) are normalized into the
-  case timeline (source=thor).
-- Ingest runs THOR automatically when `DFIR_THOR_INGEST=1` (default); disable with `DFIR_THOR_INGEST=0`.
-  The agent can also invoke `run_tool("thor-lite", ...)` on any artifact/dropzone.
+  case timeline (source=thor). Completed runs with zero `THOR assessment` records get a mandatory warning in
+  `result_summary` after any LLM summary; zero assessments are not proof of clean.
+- Ingest runs THOR automatically when `DFIR_THOR_INGEST=1` (default) over detected filesystem/KAPE/webroot
+  scan roots from archives, WPress backups, extracted directories and disk images; disable with
+  `DFIR_THOR_INGEST=0`. The agent can also invoke `run_tool("thor-lite", ...)` with `evidence_id` only.

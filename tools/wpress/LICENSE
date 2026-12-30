@@ -1,0 +1,13 @@
+WPress extractor bundled in dfir-tool-wpress
+============================================
+
+WPress Explorer
+Source: https://github.com/ozeppo/wpress-explorer
+Pinned commit: 34c7dfbc2a486f0d4de7e62722b11a0cfaf28ec0
+Version: 0.1.0
+License: GPL-3.0-or-later
+Modifications: none; vendored source is copied from the pinned commit.
+
+The full license text is available in this repository at:
+licenses/WPress-Explorer-GPL-3.0.txt
+and inside the image at /licenses/wpress/LICENSE (full GPL text); this summary notice is at /licenses/wpress/NOTICE.

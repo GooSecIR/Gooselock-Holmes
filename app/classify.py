@@ -1,7 +1,7 @@
 from pathlib import Path
 
 ARCHIVE_EXT = {
-    ".zip", ".7z", ".rar", ".gz", ".tar", ".tgz", ".bz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".cab",
+    ".zip", ".7z", ".rar", ".gz", ".tar", ".tgz", ".bz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".cab", ".wpress",
 }
 DISK_IMAGE_EXT = {
     ".e01", ".ex01", ".l01", ".lx01", ".s01", ".aff", ".aff4", ".afd", ".ad1",

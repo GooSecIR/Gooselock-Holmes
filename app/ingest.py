@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import logging
 import os
 import re
 from datetime import datetime, timezone
@@ -8,9 +9,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import config, db, documents, runner, timeline
+from . import config, db, documents, runner, scan_roots, timeline
 
-ARCHIVE_SUFFIXES = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".cab")
+log = logging.getLogger("dfir.ingest")
+
+ARCHIVE_SUFFIXES = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".cab", ".wpress")
+ARCHIVE_EXTRACTOR_TOOLS = ("7z", "wpress")
 
 EVIDENCE_KINDS = {
     "evtx", "evtx_legacy", "registry", "mft", "prefetch", "lnk", "ese", "ntds",
@@ -788,7 +792,7 @@ def _evidence_artifacts(case_id, dropzone_id, evidence_id=None):
                 rid = int(src.split(":", 1)[1])
             except Exception:
                 continue
-            if run_tools.get(rid) == "7z":
+            if run_tools.get(rid) in ("7z", "wpress"):
                 out.append(a)
     return out
 
@@ -924,13 +928,24 @@ def _archive_artifacts(dz_id, evidence_id=None):
     return [a for a in arts if a["name"].lower().endswith(ARCHIVE_SUFFIXES)]
 
 
+def _archive_tool_for(art, dz_dir):
+    try:
+        return scan_roots.archive_tool_for_path(dz_dir / art["path"])
+    except Exception:
+        return "7z"
+
+
 def _already_extracted(dz_id, evidence_id=None):
     ids = set()
     if evidence_id is None:
-        rows = db.query("SELECT inputs_json FROM runs WHERE dropzone_id=? AND tool='7z' AND status IN ('done','error')", (dz_id,))
+        rows = db.query(
+            "SELECT inputs_json FROM runs WHERE dropzone_id=? AND tool IN ('7z','wpress') AND status IN ('done','error')",
+            (dz_id,),
+        )
     else:
         rows = db.query(
-            "SELECT inputs_json FROM runs WHERE dropzone_id=? AND evidence_id=? AND tool='7z' AND status IN ('done','error')",
+            "SELECT inputs_json FROM runs WHERE dropzone_id=? AND evidence_id=? AND tool IN ('7z','wpress') "
+            "AND status IN ('done','error')",
             (dz_id, evidence_id),
         )
     for r in rows:
@@ -991,15 +1006,76 @@ def _tree_summary(case_id, dropzone_id, dz_dir, evidence_id, target_art=None, sc
 
 
 def _extract_archives(case_id, dropzone_id, dz_dir, evidence_id):
-    if not runner.image_available("dfir-tool-7z:latest"):
-        return
     for _ in range(4):
         extracted = _already_extracted(dropzone_id, evidence_id)
         pending = [a for a in _archive_artifacts(dropzone_id, evidence_id) if a["id"] not in extracted]
         if not pending:
             break
         for art in pending:
-            _safe_run("7z", {}, [art["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
+            tool = _archive_tool_for(art, dz_dir)
+            manifest = runner.load_manifest(tool) or {}
+            if not runner.image_available(manifest.get("image", "")):
+                continue
+            _safe_run(tool, {}, [art["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
+
+
+def _extracted_scopes(dz_dir, dropzone_id, evidence_id):
+    rows = db.query(
+        "SELECT id, tool FROM runs WHERE dropzone_id=? AND evidence_id=? AND tool IN ('7z','wpress') "
+        "AND status='done' ORDER BY id",
+        (dropzone_id, evidence_id),
+    )
+    scopes = []
+    seen = set()
+    for r in rows:
+        d = dz_dir / "output" / f"run_{r['id']}" / "extracted"
+        if d.exists() and d.is_dir():
+            key = str(d.resolve())
+            if key not in seen:
+                seen.add(key)
+                scopes.append((r["id"], r["tool"], d))
+    return scopes
+
+
+def _thor_scope_exists(dropzone_id, evidence_id, scope_path):
+    return bool(db.one(
+        "SELECT id FROM runs WHERE dropzone_id=? AND evidence_id=? AND tool='thor-lite' "
+        "AND scope_path=? AND status IN ('queued','running','done') ORDER BY id DESC LIMIT 1",
+        (dropzone_id, evidence_id, str(scope_path)),
+    ))
+
+
+def _auto_thor_scan(case_id, dropzone_id, dz_dir, evidence_id, scope_dir):
+    if not config.THOR_INGEST or not scan_roots.has_regular_files(scope_dir):
+        return []
+    roots = scan_roots.detect_scan_roots(scope_dir)
+    if not roots:
+        roots = scan_roots.classify_roots_with_llm(case_id, scope_dir)
+    if not roots:
+        log.warning("automatic THOR skipped for evidence #%s %s: no filesystem/webroot/KAPE scan root detected", evidence_id, scope_dir)
+        try:
+            db.set_meta(
+                f"scan_root_none_{dropzone_id}_{evidence_id}_{Path(scope_dir).name}",
+                "No filesystem/webroot/KAPE scan root detected; automatic THOR skipped",
+            )
+        except Exception:
+            pass
+        return []
+    runs = []
+    for item in roots:
+        try:
+            scan_path = scan_roots.resolve_scan_root(scope_dir, item.get("path", "."))
+        except Exception:
+            continue
+        if _thor_scope_exists(dropzone_id, evidence_id, scan_path):
+            continue
+        res = _safe_run(
+            "thor-lite", {}, [], case_id=case_id, dropzone_id=dropzone_id,
+            evidence_id=evidence_id, scope_path=scan_path,
+        )
+        if res:
+            runs.append(res)
+    return runs
 
 
 def _ingest_directory_scope(case_id, dropzone_id, dz_dir, evidence_id, scope_dir):
@@ -1017,8 +1093,7 @@ def _ingest_directory_scope(case_id, dropzone_id, dz_dir, evidence_id, scope_dir
     if (kinds & EVIDENCE_KINDS) and config.PLASO_INGEST:
         _safe_run("plaso", {}, [], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=scope_dir)
 
-    if (kinds & THOR_AUTO_KINDS) and config.THOR_INGEST:
-        _safe_run("thor-lite", {}, [], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=scope_dir)
+    _auto_thor_scan(case_id, dropzone_id, dz_dir, evidence_id, scope_dir)
 
 
 def _ingest_image_artifact(case_id, dropzone_id, dz_dir, evidence_id, image_art):
@@ -1045,6 +1120,23 @@ def _ingest_image_artifact(case_id, dropzone_id, dz_dir, evidence_id, image_art)
 
     if config.PLASO_INGEST:
         _safe_run("plaso", {}, [image_art["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
+
+    if config.THOR_INGEST:
+        extract_res = _safe_run(
+            "dissect-fs", {"operation": "extract-all"}, [image_art["id"]],
+            case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id,
+        )
+        image_scope = _latest_output_dir(dz_dir, extract_res, "extracted")
+        if image_scope:
+            _safe_run(
+                "thor-lite", {}, [], case_id=case_id, dropzone_id=dropzone_id,
+                evidence_id=evidence_id, scope_path=image_scope,
+            )
+        else:
+            _safe_run(
+                "thor-lite", {}, [image_art["id"]], case_id=case_id, dropzone_id=dropzone_id,
+                evidence_id=evidence_id,
+            )
 
 
 def _normalize_unit_runs(case_id, dropzone_id, evidence_id):
@@ -1075,21 +1167,9 @@ def _ingest_evidence_unit(case_id, dropzone_id, dz_dir, evidence_id):
         normalize_content(case_id, dropzone_id, evidence_id=evidence_id)
         arts = db.list_evidence_artifacts(dropzone_id, evidence_id)
         images = [a for a in arts if a.get("kind") == "disk_image"]
-        if images:
-            for img in images:
-                _ingest_image_artifact(case_id, dropzone_id, dz_dir, evidence_id, img)
-            return
-        scope = None
-        runs = db.query(
-            "SELECT id FROM runs WHERE dropzone_id=? AND evidence_id=? AND tool='7z' AND status='done' ORDER BY id DESC",
-            (dropzone_id, evidence_id),
-        )
-        for r in runs:
-            d = dz_dir / "output" / f"run_{r['id']}" / "extracted"
-            if d.exists() and d.is_dir():
-                scope = d
-                break
-        if scope:
+        for img in images:
+            _ingest_image_artifact(case_id, dropzone_id, dz_dir, evidence_id, img)
+        for _run_id, _tool, scope in _extracted_scopes(dz_dir, dropzone_id, evidence_id):
             _ingest_directory_scope(case_id, dropzone_id, dz_dir, evidence_id, scope)
         return
 

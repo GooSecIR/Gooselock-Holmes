@@ -1,0 +1,25 @@
+{
+  "name": "wpress-explorer",
+  "version": "0.1.0",
+  "description": "A local explorer and extractor for All-in-One WP Migration .wpress archives.",
+  "type": "module",
+  "bin": {
+    "wpress-explorer": "./bin/wpress-explorer.js"
+  },
+  "scripts": {
+    "test": "node --test",
+    "start": "node ./bin/wpress-explorer.js serve"
+  },
+  "keywords": [
+    "wordpress",
+    "wpress",
+    "all-in-one-wp-migration",
+    "backup",
+    "extractor"
+  ],
+  "author": "",
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=20"
+  }
+}

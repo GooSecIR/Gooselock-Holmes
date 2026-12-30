@@ -1,0 +1,20 @@
+{
+  "name": "wpress",
+  "description": "Extract an All-in-One WP Migration .wpress backup into /output/extracted. Use input_artifact_ids=[archive_id]. Supports plain, gzip/bzip2-compressed, and password-protected backups via the optional password parameter. Never use 7z on .wpress.",
+  "image": "dfir-tool-wpress:latest",
+  "args": [
+    "/tool/wpress_wrap.sh",
+    "{input}",
+    "/output/extracted"
+  ],
+  "params": {
+    "password": {
+      "type": "string",
+      "default": "",
+      "description": "Optional password for encrypted .wpress backups."
+    }
+  },
+  "memory": "2g",
+  "cpus": 2,
+  "timeout": 0
+}
