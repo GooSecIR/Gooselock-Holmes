@@ -5,6 +5,7 @@ Nodes reflect actual runs (statuses/durations/timestamps), reviewer rounds, and
 planned future steps.
 """
 import json
+import re
 from collections import OrderedDict
 from datetime import datetime, timezone
 
@@ -46,11 +47,35 @@ TIMELINE_TOOLS = ("chainsaw", "hayabusa", "plaso", "thor-lite")
 THOR_AUTO_KINDS = EVIDENCE_KINDS | {"executable", "web_script", "webshell_candidate", "script"}
 
 
-def _esc(s, n=180):
+def _esc(s, n=64):
     s = "" if s is None else str(s)
     s = (s.replace("&", "&amp;").replace('"', "'").replace("<", "&lt;").replace(">", "&gt;")
          .replace("|", "/").replace("\n", " ").strip())
     return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _breakable_tokens(text):
+    """Add zero-width break opportunities inside long path-like tokens only."""
+    def _wrap(match):
+        token = match.group(0)
+        if len(token) >= 14 and any(ch in token for ch in "/._:-"):
+            return re.sub(r"([/._:\-])", r"\1&#8203;", token)
+        return token
+    return re.sub(r"[^\s<>]+", _wrap, text)
+
+
+def _diagram_label(label, line_max=64, max_lines=4):
+    """Keep Mermaid node text compact and wrappable inside its box."""
+    parts = str(label or "").split("<br/>")
+    clipped = parts[:max_lines]
+    if len(parts) > max_lines:
+        clipped[-1] = clipped[-1][: max(0, line_max - 2)].rstrip() + " …"
+    lines = []
+    for line in clipped:
+        if len(line) > line_max:
+            line = line[: line_max - 1].rstrip() + "…"
+        lines.append(_breakable_tokens(line))
+    return "<br/>".join(lines)
 
 
 def _nid(prefix, *parts):
@@ -188,7 +213,7 @@ def build_process_graph(case_id):
 
     def add_node(sg, nid, label, cls="done"):
         group = current_group[0] if sg == "INGEST" else None
-        node_defs.append((sg, group, nid, label, cls))
+        node_defs.append((sg, group, nid, _diagram_label(label), cls))
 
     def ingest_group(group_id, title):
         ingest_groups[group_id] = title
@@ -470,7 +495,7 @@ def build_process_graph(case_id):
 
     if tool_nodes_created == 0:
         current_group[0] = None
-        add_node("INGEST", "TOOLS_PENDING", "Per-evidence forensic tools selected after extraction/classification<br/>Chainsaw / Hayabusa if EVTX · Dissect for images/Windows trees · Plaso · THOR where applicable", "planned")
+        add_node("INGEST", "TOOLS_PENDING", "Per-evidence tools selected after extraction<br/>Chainsaw · Hayabusa · Dissect · Plaso · THOR", "planned")
         first_anchor = unit_specs[0]["anchor"] if unit_specs else "TIMELINE"
         add_edge(first_anchor, "TOOLS_PENDING", dotted=True)
         add_edge("TOOLS_PENDING", "TIMELINE", dotted=True)

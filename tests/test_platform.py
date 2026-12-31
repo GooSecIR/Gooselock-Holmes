@@ -2766,3 +2766,72 @@ def test_thor_assessment_guard_and_concurrency_defaults(tmp_path):
     assert config.MAX_LLM_CONCURRENCY == 3
     assert config.LLM_CONCURRENCY_WAIT == 1800
 
+
+
+def test_process_graph_fit_view_max_zoom_and_bounded_labels():
+    from app import process_graph
+
+    root = Path(__file__).resolve().parents[1]
+    process = (root / "app/templates/process.html").read_text()
+    style = (root / "app/static/style.css").read_text()
+    region = (root / "app/templates/_process_graph_region.html").read_text()
+    assert "MAX_SCALE = 10" in process and "MIN_SCALE = 0.25" in process
+    assert "function fitView()" in process and "useMaxWidth: false" in process
+    assert 'window.addEventListener("resize"' in process
+    assert 'data-graph-zoom="reset"' in region and ">Fit<" in region
+    assert "height: calc(100vh - 180px)" in style and "max-height: 92vh" in style
+    assert "overflow-wrap: anywhere" in style and "max-width: 260px" in style
+
+    long_line = "C:/Windows/System32/winevt/Logs/" + "A" * 120
+    label = process_graph._diagram_label(
+        long_line + "<br/>two<br/>three<br/>four<br/>five<br/>six"
+    )
+    lines = label.split("<br/>")
+    assert len(lines) == 4
+    assert "&#8203;" in lines[0]
+    assert lines[0].count("&#8203;") >= 2
+    assert len(lines[1]) <= 64
+    raw_long = process_graph._diagram_label("X" * 200)
+    assert len(raw_long) <= 64
+
+
+def test_archive_extractions_are_queued_before_waiting(monkeypatch, tmp_path):
+    cid, dz_id = db.create_case("Parallel archive queue", "test")
+    dz = db.get_dropzone(dz_id)
+    dz_dir = db.dropzone_dir(cid, dz["name"])
+    ev = dz_dir / "evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    p1 = ev / "one.zip"
+    p2 = ev / "two.zip"
+    p1.write_bytes(b"PK\x03\x04one")
+    p2.write_bytes(b"PK\x03\x04two")
+    a1 = runner.register_artifact(cid, dz_id, dz_dir, p1)
+    a2 = runner.register_artifact(cid, dz_id, dz_dir, p2)
+
+    events = []
+    next_id = [100]
+
+    def fake_submit(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None,
+                    dropzone_id=None, evidence_id=None, scope_path=None):
+        next_id[0] += 1
+        rid = next_id[0]
+        events.append(("submit", rid, input_artifact_ids[0]))
+        return rid
+
+    def fake_execute(run_id, worker_id="inline"):
+        events.append(("wait", run_id, None))
+        if run_id == 101:
+            raise RuntimeError("boom")
+        return {"run_id": run_id, "status": "done"}
+
+    monkeypatch.setattr(config, "TOOL_INLINE", True)
+    monkeypatch.setattr(ingest.runner, "image_available", lambda image: True)
+    monkeypatch.setattr(ingest.runner, "submit_tool", fake_submit)
+    monkeypatch.setattr(ingest.runner, "execute_queued_run", fake_execute)
+    targets = [(a1["evidence_id"], a1), (a2["evidence_id"], a2)]
+    results = ingest._queue_archive_extractions(cid, dz_id, dz_dir, targets)
+    assert [e[0] for e in events[:2]] == ["submit", "submit"]
+    assert [e[0] for e in events[2:]] == ["wait", "wait"]
+    assert [e[2] for e in events[:2]] == [a1["id"], a2["id"]]
+    assert len(results) == 1
+    assert db.get_meta(f"archive_extract_error_{a1['id']}")

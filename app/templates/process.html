@@ -34,7 +34,8 @@
 <script src="/static/vendor/mermaid.min.js"></script>
 <script>
 (function () {
-  var view = { scale: 1, x: 0, y: 0, dragging: false, lastX: 0, lastY: 0, pointerId: null };
+  var view = { scale: 1, x: 0, y: 0, dragging: false, lastX: 0, lastY: 0, pointerId: null, userMoved: false };
+  var MIN_SCALE = 0.25, MAX_SCALE = 10;
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
   function parts() {
     var region = document.getElementById("process-graph");
@@ -52,18 +53,43 @@
     p.canvas.style.transform = "translate(" + view.x + "px," + view.y + "px) scale(" + view.scale + ")";
     if (p.label) p.label.textContent = Math.round(view.scale * 100) + "%";
   }
-  function resetView() { view.scale = 1; view.x = 0; view.y = 0; applyView(); }
+  function fitView() {
+    var p = parts();
+    if (!p || !p.wrap || !p.canvas) return false;
+    var svg = p.canvas.querySelector("svg");
+    if (!svg) return false;
+    var vb = svg.viewBox && svg.viewBox.baseVal;
+    var gw = (vb && vb.width) || svg.scrollWidth || svg.getBoundingClientRect().width || 0;
+    var gh = (vb && vb.height) || svg.scrollHeight || svg.getBoundingClientRect().height || 0;
+    if (!gw || !gh) return false;
+    var cs = window.getComputedStyle(p.wrap);
+    var padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    var padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    var ww = Math.max(1, p.wrap.clientWidth - padX);
+    var wh = Math.max(1, p.wrap.clientHeight - padY);
+    var scale = clamp(Math.min(ww / gw, wh / gh), MIN_SCALE, 1.25);
+    view.scale = scale;
+    view.x = (ww - gw * scale) / 2;
+    view.y = (wh - gh * scale) / 2;
+    view.userMoved = false;
+    applyView();
+    return true;
+  }
+  function resetView() {
+    if (!fitView()) { view.scale = 1; view.x = 0; view.y = 0; applyView(); }
+  }
   function zoomAt(factor, clientX, clientY) {
     var p = parts();
     if (!p || !p.wrap) return;
     var rect = p.wrap.getBoundingClientRect();
     var px = clientX - rect.left, py = clientY - rect.top;
     var oldScale = view.scale;
-    var nextScale = clamp(oldScale * factor, 0.25, 5);
+    var nextScale = clamp(oldScale * factor, MIN_SCALE, MAX_SCALE);
     var k = nextScale / oldScale;
     view.x = px - (px - view.x) * k;
     view.y = py - (py - view.y) * k;
     view.scale = nextScale;
+    view.userMoved = true;
     applyView();
   }
   function zoomCenter(factor) {
@@ -75,7 +101,8 @@
   function bindGraph() {
     var p = parts();
     if (!p) return;
-    applyView();
+    if (!fitView()) applyView();
+    requestAnimationFrame(function () { if (!view.userMoved) fitView(); });
     if (!p.wrap || p.wrap.dataset.zoomBound === "1") return;
     p.wrap.dataset.zoomBound = "1";
     p.wrap.addEventListener("wheel", function (ev) {
@@ -89,6 +116,7 @@
       view.pointerId = ev.pointerId;
       view.lastX = ev.clientX;
       view.lastY = ev.clientY;
+      view.userMoved = true;
       p.wrap.classList.add("dragging");
       try { p.wrap.setPointerCapture(ev.pointerId); } catch (e) {}
     });
@@ -131,9 +159,9 @@
           primaryTextColor: "#172b4d",
           lineColor: "#8993A4",
           fontFamily: "-apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif",
-          fontSize: "13px"
+          fontSize: "14px"
         },
-        flowchart: { htmlLabels: true, curve: "basis", useMaxWidth: true, nodeSpacing: 28, rankSpacing: 36 }
+        flowchart: { htmlLabels: true, curve: "basis", useMaxWidth: false, nodeSpacing: 28, rankSpacing: 36 }
       });
     } catch (e) {}
   }
@@ -150,6 +178,7 @@
   var savedScrollY = 0;
   initMermaid();
   renderGraph();
+  window.addEventListener("resize", function () { fitView(); });
   document.body.addEventListener("htmx:beforeSwap", function () {
     savedScrollY = window.scrollY || window.pageYOffset || 0;
   });

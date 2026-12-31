@@ -1005,18 +1005,70 @@ def _tree_summary(case_id, dropzone_id, dz_dir, evidence_id, target_art=None, sc
     return None
 
 
+def _queue_archive_extractions(case_id, dropzone_id, dz_dir, targets):
+    """Queue all pending archive runs before waiting so the normal lane can run them in parallel."""
+    queued = []
+    for eid, art in targets:
+        tool = _archive_tool_for(art, dz_dir)
+        manifest = runner.load_manifest(tool) or {}
+        if not runner.image_available(manifest.get("image", "")):
+            continue
+        try:
+            run_id = runner.submit_tool(
+                tool, {}, [art["id"]], origin="ingest", case_id=case_id,
+                dropzone_id=dropzone_id, evidence_id=eid,
+            )
+            queued.append((run_id, tool, art))
+        except Exception as exc:
+            log.warning("archive queue failed for artifact #%s (%s): %s", art.get("id"), tool, exc)
+            try:
+                db.set_meta(f"archive_extract_error_{art.get('id')}", str(exc)[:1000])
+            except Exception:
+                pass
+    results = []
+    for run_id, tool, art in queued:
+        try:
+            if getattr(config, "TOOL_INLINE", False):
+                res = runner.execute_queued_run(run_id, worker_id="inline")
+            else:
+                res = runner.wait_tool(run_id)
+            results.append(res)
+        except Exception as exc:
+            log.warning("archive extraction %s (artifact #%s) failed: %s", run_id, art.get("id"), exc)
+            try:
+                db.set_meta(f"archive_extract_error_{art.get('id')}", str(exc)[:1000])
+            except Exception:
+                pass
+    return results
+
+
+def _pending_archive_targets(dropzone_id, evidence_ids):
+    targets = []
+    seen = set()
+    for eid in evidence_ids:
+        extracted = _already_extracted(dropzone_id, eid)
+        for art in _archive_artifacts(dropzone_id, eid):
+            if art["id"] in extracted or art["id"] in seen:
+                continue
+            seen.add(art["id"])
+            targets.append((art.get("evidence_id") or eid, art))
+    return targets
+
+
 def _extract_archives(case_id, dropzone_id, dz_dir, evidence_id):
     for _ in range(4):
-        extracted = _already_extracted(dropzone_id, evidence_id)
-        pending = [a for a in _archive_artifacts(dropzone_id, evidence_id) if a["id"] not in extracted]
-        if not pending:
+        targets = _pending_archive_targets(dropzone_id, [evidence_id])
+        if not targets:
             break
-        for art in pending:
-            tool = _archive_tool_for(art, dz_dir)
-            manifest = runner.load_manifest(tool) or {}
-            if not runner.image_available(manifest.get("image", "")):
-                continue
-            _safe_run(tool, {}, [art["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
+        _queue_archive_extractions(case_id, dropzone_id, dz_dir, targets)
+
+
+def _pre_extract_archives(case_id, dropzone_id, dz_dir, evidence_ids):
+    for _ in range(4):
+        targets = _pending_archive_targets(dropzone_id, evidence_ids)
+        if not targets:
+            break
+        _queue_archive_extractions(case_id, dropzone_id, dz_dir, targets)
 
 
 def _extracted_scopes(dz_dir, dropzone_id, evidence_id):
@@ -1195,6 +1247,13 @@ def ingest_dropzone(case_id, dropzone_id):
     dz_dir = db.dropzone_dir(case_id, dz["name"])
     try:
         roots = db.list_evidence_roots(case_id, dropzone_id)
+        archive_eids = [
+            root.get("evidence_id") or root["id"]
+            for root in roots
+            if root.get("kind") == "archive"
+        ]
+        if archive_eids:
+            _pre_extract_archives(case_id, dropzone_id, dz_dir, archive_eids)
         errors = []
         for root in roots:
             eid = root.get("evidence_id") or root["id"]
