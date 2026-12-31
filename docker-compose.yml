@@ -24,6 +24,10 @@ services:
     image: gooselock-holmes:latest
     container_name: gooselock-holmes
     restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     profiles: ["", "single"]
     command: ["web"]
     environment:
@@ -52,6 +56,10 @@ services:
     image: gooselock-holmes:latest
     container_name: gooselock-holmes-web
     restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     profiles: ["split"]
     command: ["server"]
     environment:
@@ -78,6 +86,10 @@ services:
     image: gooselock-holmes:latest
     container_name: gooselock-holmes-worker
     restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     profiles: ["split"]
     command: ["worker"]
     environment:

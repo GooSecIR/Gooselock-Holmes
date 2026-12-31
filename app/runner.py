@@ -591,6 +591,7 @@ def _execute_queued_run_once(run_id, worker_id="tool-worker"):
                 security_opt=["no-new-privileges"],
                 pids_limit=256,
                 shm_size=256 * 1024 * 1024,
+                ulimits=[{"Name": "nofile", "Soft": 65536, "Hard": 65536}],
             )
             if memory:
                 hc["mem_limit"] = memory

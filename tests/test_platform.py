@@ -2925,3 +2925,36 @@ def test_llm_step_metadata_includes_max_steps(monkeypatch):
     assert "m.extra.max_steps" in log_tpl
     assert "c.max_steps" in runs_tpl
     assert "t.max_steps" in chat_tpl
+
+
+def test_db_operations_do_not_leak_file_descriptors():
+    cid, dz_id = db.create_case("DB fd leak", "test")
+    for _ in range(10):
+        db.query("SELECT 1")
+        db.set_meta("fd_test", "x")
+    def open_db_fds():
+        n = 0
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{name}")
+            except OSError:
+                continue
+            if str(config.DB_PATH) in target:
+                n += 1
+        return n
+    before = open_db_fds()
+    for i in range(150):
+        db.query("SELECT * FROM cases WHERE id=?", (cid,))
+        db.one("SELECT value FROM meta WHERE key=?", ("fd_test",))
+        db.execute("UPDATE cases SET updated_at=? WHERE id=?", (db.now(), cid))
+    after = open_db_fds()
+    assert after <= before + 2
+
+
+def test_ulimits_raised_for_app_and_tool_containers():
+    root = Path(__file__).resolve().parents[1]
+    compose = (root / "docker-compose.yml").read_text()
+    assert compose.count("soft: 65536") >= 3
+    assert compose.count("hard: 65536") >= 3
+    runner_src = (root / "app/runner.py").read_text()
+    assert '"Name": "nofile"' in runner_src and "65536" in runner_src

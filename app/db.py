@@ -17,6 +17,16 @@ _DB_TRANSIENT_ERRORS = (
     "disk i/o error",
 )
 
+class _ClosingConnection(sqlite3.Connection):
+    """Commit/rollback sqlite's context manager and always release the fd."""
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cases (
     id TEXT PRIMARY KEY,
@@ -226,7 +236,7 @@ def connect():
     for attempt in range(_DB_CONNECT_ATTEMPTS):
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH, timeout=30)
+            conn = sqlite3.connect(config.DB_PATH, timeout=30, factory=_ClosingConnection)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
