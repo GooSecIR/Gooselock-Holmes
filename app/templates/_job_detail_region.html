@@ -151,7 +151,7 @@
       <tbody>
       {% for c in job_agent_calls %}
         <tr>
-          <td class="mono">{{ c.step }}</td>
+          <td class="mono">{{ c.step }}{% if c.max_steps %}/{{ c.max_steps }}{% endif %}</td>
           <td><span class="badge {{ c.status }}">{{ c.status }}</span></td>
           <td class="mono small">{{ c.tool_label }}{% if c.run_id %} <a href="/runs/{{ c.run_id }}">run #{{ c.run_id }}</a>{% endif %}</td>
           <td class="small">{{ c.action }}</td>

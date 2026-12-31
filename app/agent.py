@@ -582,7 +582,7 @@ def execute_tool_call_batch(case_id, dz, calls, execute_fn=None, max_light=None)
             executor.shutdown(wait=True)
     return results
 
-def _drain_context_notes(case_id, messages, seen_id, step=None):
+def _drain_context_notes(case_id, messages, seen_id, step=None, max_steps=None):
     notes = db.list_context_notes(case_id, after_id=seen_id, limit=200)
     for n in notes:
         seen_id = max(int(seen_id), int(n["id"]))
@@ -596,7 +596,10 @@ def _drain_context_notes(case_id, messages, seen_id, step=None):
             "Use this analyst context where relevant; continue evidence-based investigation and finish normally."
         )
         messages.append({"role": "user", "content": text})
-        _save_message(case_id, "user", text, {"injected_context_id": n["id"], "step": step})
+        extra = {"injected_context_id": n["id"], "step": step}
+        if max_steps is not None:
+            extra["max_steps"] = max_steps
+        _save_message(case_id, "user", text, extra)
     return seen_id, notes
 
 
@@ -604,16 +607,19 @@ def _run_agent_steps(case_id, dz, messages, max_steps, context_seen_id, step_off
     """Run one tool-enabled analyst loop; returns (draft, steps_run, context_seen_id)."""
     draft = ""
     steps_run = 0
+    total_steps = step_offset + max_steps
     for local_step in range(max_steps):
         steps_run = local_step + 1
         step_no = step_offset + steps_run
-        context_seen_id, _ = _drain_context_notes(case_id, messages, context_seen_id, step=step_no)
+        context_seen_id, _ = _drain_context_notes(
+            case_id, messages, context_seen_id, step=step_no, max_steps=total_steps
+        )
         remaining = max_steps - local_step
         if remaining == 4:
             nudge = ("You have 4 steps left. Record your remaining key findings with add_finding now, "
                      "then on the next turn provide your final draft summary without calling any more tools.")
             messages.append({"role": "user", "content": nudge})
-            _save_message(case_id, "user", nudge, {"nudge": True, "step": step_no})
+            _save_message(case_id, "user", nudge, {"nudge": True, "step": step_no, "max_steps": total_steps})
         final_turn = remaining <= 1
         resp = chat(case_id, messages, [] if final_turn else TOOLS_SPEC, model=config.LLM_MODEL,
                     max_tokens=8000 if not final_turn else 4000)
@@ -631,12 +637,12 @@ def _run_agent_steps(case_id, dz, messages, max_steps, context_seen_id, step_off
             "model": config.LLM_MODEL, "tool_calls": [
                 {"id": tc.get("id"), "name": (tc.get("function") or {}).get("name"),
                  "arguments": (tc.get("function") or {}).get("arguments")} for tc in tool_calls
-            ], "usage": resp.get("usage"), "step": step_no,
+            ], "usage": resp.get("usage"), "step": step_no, "max_steps": total_steps,
         })
         if not tool_calls:
             if remaining > 1:
                 context_seen_id, new_notes = _drain_context_notes(
-                    case_id, messages, context_seen_id, step=step_no
+                    case_id, messages, context_seen_id, step=step_no, max_steps=total_steps
                 )
                 if new_notes:
                     continue
@@ -664,6 +670,7 @@ def _run_agent_steps(case_id, dz, messages, max_steps, context_seen_id, step_off
             })
             _save_message(case_id, "tool", out_text[:20000], {
                 "tool_call_id": call["tool_call_id"], "name": call["name"], "args": call["args"],
+                "step": step_no, "max_steps": total_steps,
             })
     return draft, steps_run, context_seen_id
 

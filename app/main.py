@@ -1825,6 +1825,7 @@ def api_chat_detail(case_id: str, chat_id: int):
     )
     for t in live_trace:
         t["args"] = parse_json(t.pop("args_json", "{}"), {}) or {}
+        t["max_steps"] = max(1, int(getattr(config, "CHAT_MAX_STEPS", 24) or 24))
     findings = db.query(
         "SELECT id,title,severity,description,rationale,event_ids_json,created_at FROM chat_findings WHERE chat_id=? ORDER BY id",
         (chat_id,),

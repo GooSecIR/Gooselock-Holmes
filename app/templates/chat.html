@@ -129,7 +129,7 @@
       try { args = JSON.stringify(t.args || {}); } catch (e) { args = String(t.args || ""); }
       html += '<div class="chat-tool">' +
         '<span class="badge ' + esc(t.status || "done") + '">' + esc(t.name || "tool") + '</span> ' +
-        (t.step ? '<span class="small muted">step ' + esc(t.step) + '</span> ' : '') +
+        (t.step ? '<span class="small muted">step ' + esc(t.step) + (t.max_steps ? "/" + esc(t.max_steps) : "") + '</span> ' : '') +
         '<span class="small muted">' + esc(t.summary || "") + '</span>' +
         (args && args !== "{}" ? '<pre>' + esc(trunc(args, 700)) + '</pre>' : '') +
         (t.result_preview ? '<pre class="chat-tool-result">' + esc(trunc(t.result_preview, 900)) + '</pre>' : '') +
@@ -161,7 +161,7 @@
       try { args = JSON.stringify(t.args || {}); } catch (e) { args = String(t.args || ""); }
       html += '<div class="chat-tool">' +
         '<span class="badge ' + esc(t.status || "running") + '">' + esc(t.name || "tool") + '</span> ' +
-        '<span class="small muted">' + esc(t.status || "running") + (t.step ? " · step " + esc(t.step) : "") + '</span> ' +
+        '<span class="small muted">' + esc(t.status || "running") + (t.step ? " · step " + esc(t.step) + (t.max_steps ? "/" + esc(t.max_steps) : "") : "") + '</span> ' +
         '<span class="small muted">' + esc(t.summary || "") + '</span>' +
         (args && args !== "{}" ? '<pre>' + esc(trunc(args, 700)) + '</pre>' : '') +
         (t.result_preview ? '<pre class="chat-tool-result">' + esc(trunc(t.result_preview, 900)) + '</pre>' : '') +

@@ -965,14 +965,45 @@ def _rebuild_sessions(case_id, dropzone_id):
         pass
 
 
+def _run_jobs(case_id, dropzone_id, jobs, origin="ingest"):
+    """Queue all jobs first, then wait, so the tool lanes can run them concurrently."""
+    queued = []
+    for idx, job in enumerate(jobs or []):
+        tool = job.get("tool")
+        try:
+            run_id = runner.submit_tool(
+                tool, job.get("params") or {}, job.get("inputs") or [],
+                origin=origin, case_id=case_id, dropzone_id=dropzone_id,
+                evidence_id=job.get("evidence_id"), scope_path=job.get("scope_path"),
+            )
+            queued.append((idx, job, run_id))
+        except Exception as exc:
+            log.warning("ingest queue failed for %s: %s", tool, exc)
+            try:
+                db.set_meta(f"ingest_queue_error_{case_id}_{tool}_{idx}", str(exc)[:1000])
+            except Exception:
+                pass
+    results = {}
+    for idx, job, run_id in queued:
+        try:
+            if getattr(config, "TOOL_INLINE", False):
+                res = runner.execute_queued_run(run_id, worker_id="inline")
+            else:
+                res = runner.wait_tool(run_id)
+        except Exception as exc:
+            log.warning("ingest tool %s (%s) failed: %s", job.get("tool"), run_id, exc)
+            res = None
+        key = job.get("key")
+        results[key if key is not None else idx] = res
+    return results
+
+
 def _safe_run(tool, params=None, inputs=None, case_id=None, dropzone_id=None, evidence_id=None, scope_path=None, origin="ingest"):
-    try:
-        return runner.run_tool(
-            tool, params or {}, inputs or [], origin=origin, case_id=case_id,
-            dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=scope_path,
-        )
-    except runner.RunnerError:
-        return None
+    job = {
+        "tool": tool, "params": params or {}, "inputs": inputs or [],
+        "evidence_id": evidence_id, "scope_path": scope_path,
+    }
+    return _run_jobs(case_id, dropzone_id, [job], origin=origin).get(0)
 
 
 def _latest_output_dir(dz_dir, run_result, suffix="extracted"):
@@ -1097,7 +1128,7 @@ def _thor_scope_exists(dropzone_id, evidence_id, scope_path):
     ))
 
 
-def _auto_thor_scan(case_id, dropzone_id, dz_dir, evidence_id, scope_dir):
+def _scan_root_jobs(case_id, dropzone_id, dz_dir, evidence_id, scope_dir):
     if not config.THOR_INGEST or not scan_roots.has_regular_files(scope_dir):
         return []
     roots = scan_roots.detect_scan_roots(scope_dir)
@@ -1113,7 +1144,7 @@ def _auto_thor_scan(case_id, dropzone_id, dz_dir, evidence_id, scope_dir):
         except Exception:
             pass
         return []
-    runs = []
+    jobs = []
     for item in roots:
         try:
             scan_path = scan_roots.resolve_scan_root(scope_dir, item.get("path", "."))
@@ -1121,74 +1152,114 @@ def _auto_thor_scan(case_id, dropzone_id, dz_dir, evidence_id, scope_dir):
             continue
         if _thor_scope_exists(dropzone_id, evidence_id, scan_path):
             continue
-        res = _safe_run(
-            "thor-lite", {}, [], case_id=case_id, dropzone_id=dropzone_id,
-            evidence_id=evidence_id, scope_path=scan_path,
-        )
-        if res:
-            runs.append(res)
-    return runs
+        jobs.append({
+            "key": f"thor:{scan_path}",
+            "tool": "thor-lite", "params": {}, "inputs": [],
+            "evidence_id": evidence_id, "scope_path": scan_path,
+        })
+    return jobs
+
+
+def _auto_thor_scan(case_id, dropzone_id, dz_dir, evidence_id, scope_dir):
+    jobs = _scan_root_jobs(case_id, dropzone_id, dz_dir, evidence_id, scope_dir)
+    if not jobs:
+        return []
+    results = _run_jobs(case_id, dropzone_id, jobs)
+    return [res for res in results.values() if res]
 
 
 def _ingest_directory_scope(case_id, dropzone_id, dz_dir, evidence_id, scope_dir):
-    summary = _tree_summary(case_id, dropzone_id, dz_dir, evidence_id, scope_dir=scope_dir)
     arts = db.list_evidence_artifacts(dropzone_id, evidence_id)
     kinds = {a["kind"] for a in arts if a["kind"] not in ("archive",)}
-
+    jobs = []
+    if config.DISSECT_INGEST:
+        jobs.append({
+            "key": "tree", "tool": "dissect-fs",
+            "params": {"operation": "tree", "path": "*"}, "inputs": [],
+            "evidence_id": evidence_id, "scope_path": scope_dir,
+        })
     if kinds & {"evtx", "evtx_legacy"}:
-        _safe_run("chainsaw", {}, [], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=scope_dir)
-        _safe_run("hayabusa", {}, [], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=scope_dir)
-
+        for tool in ("chainsaw", "hayabusa"):
+            jobs.append({
+                "key": f"tu:{tool}", "tool": tool, "params": {}, "inputs": [],
+                "evidence_id": evidence_id, "scope_path": scope_dir,
+            })
     if (kinds & WINDOWS_KINDS) and config.DISSECT_INGEST and config.DISSECT_BUNDLE_INGEST:
-        _safe_run("dissect-bundle", {}, [], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=scope_dir)
-
+        jobs.append({
+            "key": "tu:dissect-bundle", "tool": "dissect-bundle", "params": {}, "inputs": [],
+            "evidence_id": evidence_id, "scope_path": scope_dir,
+        })
     if (kinds & EVIDENCE_KINDS) and config.PLASO_INGEST:
-        _safe_run("plaso", {}, [], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=scope_dir)
-
-    _auto_thor_scan(case_id, dropzone_id, dz_dir, evidence_id, scope_dir)
+        jobs.append({
+            "key": "tu:plaso", "tool": "plaso", "params": {}, "inputs": [],
+            "evidence_id": evidence_id, "scope_path": scope_dir,
+        })
+    jobs.extend(_scan_root_jobs(case_id, dropzone_id, dz_dir, evidence_id, scope_dir))
+    if jobs:
+        _run_jobs(case_id, dropzone_id, jobs)
 
 
 def _ingest_image_artifact(case_id, dropzone_id, dz_dir, evidence_id, image_art):
     summary = _tree_summary(case_id, dropzone_id, dz_dir, evidence_id, target_art=image_art) or {}
     os_guess = summary.get("os_guess")
     has_evtx = bool(summary.get("has_windows_evtx"))
+    img_inputs = [image_art["id"]]
 
+    jobs = []
     if config.DISSECT_INGEST:
         if os_guess == "windows" and config.DISSECT_BUNDLE_INGEST:
-            _safe_run("dissect-bundle", {}, [image_art["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
+            jobs.append({
+                "key": "os", "tool": "dissect-bundle", "params": {}, "inputs": img_inputs,
+                "evidence_id": evidence_id,
+            })
         elif os_guess == "linux":
-            _safe_run("dissect", {"function": "osinfo,hostname,version,users"}, [image_art["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
-
+            jobs.append({
+                "key": "os", "tool": "dissect",
+                "params": {"function": "osinfo,hostname,version,users"}, "inputs": img_inputs,
+                "evidence_id": evidence_id,
+            })
     if has_evtx and config.DISSECT_INGEST:
-        res = _safe_run(
-            "dissect-fs", {"operation": "extract", "path": "c:/Windows/System32/winevt/Logs/*"},
-            [image_art["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id,
-        )
-        evtx_scope = _latest_output_dir(dz_dir, res, "extracted")
-        evtx_outputs = [o for o in (res or {}).get("outputs") or [] if o.get("name", "").lower().endswith(".evtx")]
-        if evtx_scope and evtx_outputs:
-            _safe_run("chainsaw", {}, [], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=evtx_scope)
-            _safe_run("hayabusa", {}, [], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id, scope_path=evtx_scope)
-
+        jobs.append({
+            "key": "evtx_extract", "tool": "dissect-fs",
+            "params": {"operation": "extract", "path": "c:/Windows/System32/winevt/Logs/*"},
+            "inputs": img_inputs, "evidence_id": evidence_id,
+        })
     if config.PLASO_INGEST:
-        _safe_run("plaso", {}, [image_art["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
-
+        jobs.append({
+            "key": "plaso", "tool": "plaso", "params": {}, "inputs": img_inputs,
+            "evidence_id": evidence_id,
+        })
     if config.THOR_INGEST:
-        extract_res = _safe_run(
-            "dissect-fs", {"operation": "extract-all"}, [image_art["id"]],
-            case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id,
-        )
-        image_scope = _latest_output_dir(dz_dir, extract_res, "extracted")
+        jobs.append({
+            "key": "thor_extract", "tool": "dissect-fs", "params": {"operation": "extract-all"},
+            "inputs": img_inputs, "evidence_id": evidence_id,
+        })
+    results = _run_jobs(case_id, dropzone_id, jobs)
+
+    next_jobs = []
+    evtx_res = results.get("evtx_extract")
+    evtx_scope = _latest_output_dir(dz_dir, evtx_res, "extracted")
+    evtx_outputs = [o for o in (evtx_res or {}).get("outputs") or [] if o.get("name", "").lower().endswith(".evtx")]
+    if evtx_scope and evtx_outputs:
+        for tool in ("chainsaw", "hayabusa"):
+            next_jobs.append({
+                "key": f"evtx:{tool}", "tool": tool, "params": {}, "inputs": [],
+                "evidence_id": evidence_id, "scope_path": evtx_scope,
+            })
+    if config.THOR_INGEST:
+        image_scope = _latest_output_dir(dz_dir, results.get("thor_extract"), "extracted")
         if image_scope:
-            _safe_run(
-                "thor-lite", {}, [], case_id=case_id, dropzone_id=dropzone_id,
-                evidence_id=evidence_id, scope_path=image_scope,
-            )
+            next_jobs.append({
+                "key": "thor", "tool": "thor-lite", "params": {}, "inputs": [],
+                "evidence_id": evidence_id, "scope_path": image_scope,
+            })
         else:
-            _safe_run(
-                "thor-lite", {}, [image_art["id"]], case_id=case_id, dropzone_id=dropzone_id,
-                evidence_id=evidence_id,
-            )
+            next_jobs.append({
+                "key": "thor", "tool": "thor-lite", "params": {}, "inputs": img_inputs,
+                "evidence_id": evidence_id,
+            })
+    if next_jobs:
+        _run_jobs(case_id, dropzone_id, next_jobs)
 
 
 def _normalize_unit_runs(case_id, dropzone_id, evidence_id):
@@ -1231,11 +1302,20 @@ def _ingest_evidence_unit(case_id, dropzone_id, dz_dir, evidence_id):
         return
 
     normalize_content(case_id, dropzone_id, evidence_id=evidence_id)
+    jobs = []
     if kind in ("evtx", "evtx_legacy"):
-        _safe_run("chainsaw", {}, [root["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
-        _safe_run("hayabusa", {}, [root["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
+        for tool in ("chainsaw", "hayabusa"):
+            jobs.append({
+                "key": tool, "tool": tool, "params": {}, "inputs": [root["id"]],
+                "evidence_id": evidence_id,
+            })
     elif kind in THOR_AUTO_KINDS and config.THOR_INGEST:
-        _safe_run("thor-lite", {}, [root["id"]], case_id=case_id, dropzone_id=dropzone_id, evidence_id=evidence_id)
+        jobs.append({
+            "key": "thor", "tool": "thor-lite", "params": {}, "inputs": [root["id"]],
+            "evidence_id": evidence_id,
+        })
+    if jobs:
+        _run_jobs(case_id, dropzone_id, jobs)
 
 
 def ingest_dropzone(case_id, dropzone_id):

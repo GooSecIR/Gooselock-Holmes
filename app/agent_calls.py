@@ -174,6 +174,7 @@ def collect_agent_calls(case_id, messages=None):
                 calls.append({
                     "call_id": call_id,
                     "step": step,
+                    "max_steps": extra.get("max_steps"),
                     "created_at": m["created_at"],
                     "name": name,
                     "resolved_tool": resolved_tool,

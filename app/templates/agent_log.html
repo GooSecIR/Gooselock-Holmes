@@ -13,7 +13,7 @@
   <div class="small">
     <span class="badge">{{ m.role }}</span>
     {% if m.extra.name %}<span class="mono">{{ m.extra.name }}</span>{% endif %}
-    {% if m.extra.step %}<span class="muted">step {{ m.extra.step }}</span>{% endif %}
+    {% if m.extra.step %}<span class="muted">step {{ m.extra.step }}{% if m.extra.max_steps %}/{{ m.extra.max_steps }}{% endif %}</span>{% endif %}
     <span class="muted">#{{ m.id }} · {{ m.created_at }}</span>
     {% if m.extra.tool_calls %}<span class="muted">· {{ m.extra.tool_calls|length }} tool call(s)</span>{% endif %}
   </div>

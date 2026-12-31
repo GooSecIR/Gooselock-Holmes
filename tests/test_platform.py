@@ -1176,16 +1176,26 @@ def test_per_evidence_ingest_routing(monkeypatch, tmp_path):
     assert a_evtx["kind"] == "evtx"
 
     calls = []
+    pending = {}
+    next_id = [500]
 
-    def fake_run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None, dropzone_id=None, evidence_id=None, scope_path=None):
+    def fake_submit(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None, dropzone_id=None, evidence_id=None, scope_path=None):
+        next_id[0] += 1
+        rid = next_id[0]
         calls.append({
             "tool": tool, "params": params or {}, "inputs": list(input_artifact_ids or []),
             "evidence_id": evidence_id, "scope_path": Path(scope_path) if scope_path else None,
             "origin": origin,
         })
-        return {"status": "done", "run_id": 0, "outputs": []}
+        pending[rid] = {"status": "done", "run_id": rid, "outputs": []}
+        return rid
 
-    monkeypatch.setattr(ingest.runner, "run_tool", fake_run_tool)
+    def fake_execute(run_id, worker_id="inline"):
+        return pending[run_id]
+
+    monkeypatch.setattr(config, "TOOL_INLINE", True)
+    monkeypatch.setattr(ingest.runner, "submit_tool", fake_submit)
+    monkeypatch.setattr(ingest.runner, "execute_queued_run", fake_execute)
     monkeypatch.setattr(ingest.runner, "image_available", lambda image: True)
     for flag in ("DISSECT_INGEST", "DISSECT_BUNDLE_INGEST", "PLASO_INGEST", "THOR_INGEST"):
         monkeypatch.setattr(config, flag, True)
@@ -1231,18 +1241,29 @@ def test_e01_auto_evtx_and_optional_thor(monkeypatch):
     extract_dir.mkdir(parents=True, exist_ok=True)
 
     calls = []
+    pending = {}
+    next_id = [700]
 
-    def fake_run_tool(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None, dropzone_id=None, evidence_id=None, scope_path=None):
+    def fake_submit(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None, dropzone_id=None, evidence_id=None, scope_path=None):
         params = params or {}
+        next_id[0] += 1
+        rid = next_id[0]
         calls.append({"tool": tool, "params": params, "inputs": list(input_artifact_ids or []),
                       "evidence_id": evidence_id, "scope_path": Path(scope_path) if scope_path else None})
         if tool == "dissect-fs" and params.get("operation") == "tree":
-            return {"status": "done", "run_id": 1, "outputs": [{"name": "tree.json", "path": "output/fake_tree.json"}]}
-        if tool == "dissect-fs" and params.get("operation") == "extract":
-            return {"status": "done", "run_id": 999, "outputs": [{"name": "Security.evtx"}]}
-        return {"status": "done", "run_id": 2, "outputs": []}
+            pending[rid] = {"status": "done", "run_id": 1, "outputs": [{"name": "tree.json", "path": "output/fake_tree.json"}]}
+        elif tool == "dissect-fs" and params.get("operation") == "extract":
+            pending[rid] = {"status": "done", "run_id": 999, "outputs": [{"name": "Security.evtx"}]}
+        else:
+            pending[rid] = {"status": "done", "run_id": rid, "outputs": []}
+        return rid
 
-    monkeypatch.setattr(ingest.runner, "run_tool", fake_run_tool)
+    def fake_execute(run_id, worker_id="inline"):
+        return pending[run_id]
+
+    monkeypatch.setattr(config, "TOOL_INLINE", True)
+    monkeypatch.setattr(ingest.runner, "submit_tool", fake_submit)
+    monkeypatch.setattr(ingest.runner, "execute_queued_run", fake_execute)
     monkeypatch.setattr(ingest.runner, "image_available", lambda image: True)
     for flag in ("DISSECT_INGEST", "DISSECT_BUNDLE_INGEST", "PLASO_INGEST", "THOR_INGEST"):
         monkeypatch.setattr(config, flag, True)
@@ -2683,11 +2704,11 @@ def test_auto_thor_scan_uses_detected_scan_root(monkeypatch, tmp_path):
     (scope / "site" / "wp-config.php").write_text("<?php")
     calls = []
     monkeypatch.setattr(config, "THOR_INGEST", True)
-    monkeypatch.setattr(ingest, "_safe_run", lambda tool, params=None, inputs=None, **kw: calls.append((tool, params, inputs, kw)) or {"run_id": 1})
+    monkeypatch.setattr(ingest, "_run_jobs", lambda case_id, dz_id, jobs, **kw: calls.extend(jobs) or {j.get("key"): {"run_id": 1} for j in jobs})
     roots = ingest._auto_thor_scan(cid, dz_id, dz_dir, 1, scope)
     assert roots and len(calls) == 1
-    assert calls[0][0] == "thor-lite"
-    assert Path(calls[0][3]["scope_path"]) == (scope / "site").resolve()
+    assert calls[0]["tool"] == "thor-lite"
+    assert Path(calls[0]["scope_path"]) == (scope / "site").resolve()
 
 
 def test_thor_scope_normalizes_files_and_rejects_unextracted_archive(monkeypatch, tmp_path):
@@ -2835,3 +2856,72 @@ def test_archive_extractions_are_queued_before_waiting(monkeypatch, tmp_path):
     assert [e[2] for e in events[:2]] == [a1["id"], a2["id"]]
     assert len(results) == 1
     assert db.get_meta(f"archive_extract_error_{a1['id']}")
+
+
+def test_ingest_directory_tools_queue_before_wait(monkeypatch, tmp_path):
+    cid, dz_id = db.create_case("Ingest parallel directory", "test")
+    dz = db.get_dropzone(dz_id)
+    dz_dir = db.dropzone_dir(cid, dz["name"])
+    scope = dz_dir / "output" / "run_1" / "extracted"
+    scope.mkdir(parents=True)
+    (scope / "site").mkdir()
+    (scope / "site" / "wp-config.php").write_text("<?php")
+
+    events = []
+    next_id = [500]
+
+    def fake_submit(tool, params=None, input_artifact_ids=None, origin="manual", case_id=None,
+                    dropzone_id=None, evidence_id=None, scope_path=None):
+        next_id[0] += 1
+        rid = next_id[0]
+        events.append(("submit", tool, (params or {}).get("operation")))
+        return rid
+
+    def fake_execute(run_id, worker_id="inline"):
+        events.append(("wait", run_id, None))
+        return {"run_id": run_id, "status": "done", "outputs": []}
+
+    monkeypatch.setattr(config, "TOOL_INLINE", True)
+    monkeypatch.setattr(config, "DISSECT_INGEST", True)
+    monkeypatch.setattr(config, "DISSECT_BUNDLE_INGEST", True)
+    monkeypatch.setattr(config, "PLASO_INGEST", True)
+    monkeypatch.setattr(config, "THOR_INGEST", True)
+    monkeypatch.setattr(ingest.db, "list_evidence_artifacts", lambda dz, eid: [{"kind": "evtx"}])
+    monkeypatch.setattr(ingest.scan_roots, "has_regular_files", lambda p: True)
+    monkeypatch.setattr(ingest.scan_roots, "detect_scan_roots", lambda p: [{"path": ".", "kind": "windows_fs"}])
+    monkeypatch.setattr(ingest, "_thor_scope_exists", lambda *a: False)
+    monkeypatch.setattr(ingest.runner, "submit_tool", fake_submit)
+    monkeypatch.setattr(ingest.runner, "execute_queued_run", fake_execute)
+
+    ingest._ingest_directory_scope(cid, dz_id, dz_dir, 1, scope)
+    submit_idx = [i for i, e in enumerate(events) if e[0] == "submit"]
+    wait_idx = [i for i, e in enumerate(events) if e[0] == "wait"]
+    assert max(submit_idx) < min(wait_idx)
+    tools = {e[1] for e in events if e[0] == "submit"}
+    assert {"dissect-fs", "chainsaw", "hayabusa", "dissect-bundle", "plaso", "thor-lite"} <= tools
+
+
+def test_llm_step_metadata_includes_max_steps(monkeypatch):
+    from app import agent
+    cid, dz_id = db.create_case("Step denominator", "test")
+
+    def fake_chat(case_id, messages, tools, model=None, max_tokens=8192):
+        return {"choices": [{"message": {"role": "assistant", "content": "## Overview\nDone."}}]}
+
+    monkeypatch.setattr(agent, "chat", fake_chat)
+    out = agent.run_analysis(cid, dz_id, max_steps=7)
+    assert out.startswith("## Overview")
+    rows = db.query(
+        "SELECT extra_json FROM agent_messages WHERE case_id=? AND role='assistant' ORDER BY id",
+        (cid,),
+    )
+    extras = [json.loads(r["extra_json"]) for r in rows]
+    stepped = [e for e in extras if e.get("step")]
+    assert stepped and stepped[0]["step"] == 1 and stepped[0]["max_steps"] == 7
+    root = Path(__file__).resolve().parents[1]
+    log_tpl = (root / "app/templates/agent_log.html").read_text()
+    runs_tpl = (root / "app/templates/_runs_region.html").read_text()
+    chat_tpl = (root / "app/templates/chat.html").read_text()
+    assert "m.extra.max_steps" in log_tpl
+    assert "c.max_steps" in runs_tpl
+    assert "t.max_steps" in chat_tpl

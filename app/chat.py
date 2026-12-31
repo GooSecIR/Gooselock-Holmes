@@ -304,6 +304,7 @@ def run_chat_turn(chat_id):
                 trace.append({
                     "id": tc_row_id,
                     "step": steps_used,
+                    "max_steps": max_steps,
                     "name": name,
                     "args": args,
                     "status": status,
@@ -340,5 +341,6 @@ def run_chat_turn(chat_id):
     return save_assistant(final, {
         "model": getattr(config, "CHAT_MODEL", config.LLM_MODEL),
         "steps": steps_used,
+        "max_steps": max(1, int(getattr(config, "CHAT_MAX_STEPS", 24) or 24)),
         "trace": trace,
     })
